@@ -398,6 +398,73 @@ def regime_label(score) -> str:
         return "약한 Risk-Off"
     return "Risk-Off (위험 회피)"
 
+def regime_band(score: float) -> str:
+    """히스토리용 3단 국면: Risk-On(>=65) / 중립 / Risk-Off(<=35)."""
+    if score >= 65:
+        return "Risk-On"
+    if score <= 35:
+        return "Risk-Off"
+    return "중립"
+
+def regime_history_series(factors: dict, window: int = 252,
+                          min_periods: int = 120) -> pd.Series:
+    """팩터별 일별 z-score를 가중합산한 레짐 점수 시계열 (0~100).
+
+    factors: compute_regime_score와 같은 입력 {라벨: (series, sign, weight)}.
+    각 날짜마다 최근 window일 구간의 평균·표준편차로 z를 구한다.
+    그날 데이터가 없는 팩터는 제외하고 남은 가중치로 정규화한다.
+    마지막 날짜의 값은 compute_regime_score 결과와 일치한다
+    (window가 다 찼을 때 같은 252일 구간을 쓰기 때문).
+    """
+    if not factors:
+        return pd.Series(dtype=float)
+    aligned = {}
+    signs, weights = {}, {}
+    for label, (series, sign, weight) in factors.items():
+        s = pd.Series(series).dropna()
+        if len(s) < min_periods:
+            continue
+        aligned[label] = s
+        signs[label] = sign
+        weights[label] = weight
+    if not aligned:
+        return pd.Series(dtype=float)
+    df = pd.DataFrame(aligned).sort_index()
+    scores, wsum = [], []
+    for label in aligned:
+        col = df[label]
+        mu = col.rolling(window, min_periods=min_periods).mean()
+        sd = col.rolling(window, min_periods=min_periods).std()
+        z = (col - mu) / sd
+        # 표준편차가 0인 평탄 구간은 z=0 (zscore_percentile과 동일 규칙).
+        # 창이 덜 찬 구간(sd NaN)은 NaN 그대로 두어 히스토리에서 제외한다.
+        z = z.mask(sd == 0, 0.0)
+        contrib = np.clip(signs[label] * z, -2.5, 2.5) / 2.5  # -1..1
+        scores.append(contrib * weights[label])
+        wsum.append(pd.Series(np.where(col.notna(), weights[label], np.nan), index=df.index))
+    total = pd.concat(scores, axis=1).sum(axis=1, min_count=1)
+    w = pd.concat(wsum, axis=1).sum(axis=1, min_count=1)
+    out = 50 + 50 * (total / w)
+    return out.dropna().rename("레짐 점수")
+
+def regime_transitions(scores: pd.Series) -> pd.DataFrame:
+    """점수 시계열에서 국면 전환 구간 목록. 반환: 시작일/종료일/국면/지속일수."""
+    s = pd.Series(scores).dropna()
+    if s.empty:
+        return pd.DataFrame(columns=["시작일", "종료일", "국면", "지속일수"])
+    bands = s.map(regime_band)
+    # 연속된 같은 국면을 하나의 구간으로 묶는다
+    group = (bands != bands.shift()).cumsum()
+    rows = []
+    for _, seg in bands.groupby(group):
+        rows.append({
+            "시작일": seg.index[0].strftime("%Y-%m-%d"),
+            "종료일": seg.index[-1].strftime("%Y-%m-%d"),
+            "국면": seg.iloc[0],
+            "지속일수": len(seg),
+        })
+    return pd.DataFrame(rows)
+
 def macro_sensitivity(stock_prices: pd.Series, macro_series: dict,
                       transforms: dict = None) -> pd.DataFrame:
     """종목 일별 수익률을 각 매크로 변화에 단변량 회귀한 민감도 표.
@@ -987,6 +1054,39 @@ with tab2:
             missing = [label for label, *_ in REGIME_FACTORS if label not in factor_series]
             if missing:
                 st.caption("조회 실패로 제외된 지표: " + ", ".join(missing))
+            # --- 레짐 히스토리 (신규): 점수 시계열 + 국면 전환 구간 ---
+            st.markdown("#### 레짐 점수 히스토리 — 국면이 어떻게 바뀌어 왔는가")
+            st.markdown('<p class="section-note">매일 그날 기준 최근 1년 분포로 다시 계산한 점수입니다. '
+                        '빨간 음영(65↑)은 Risk-On, 파란 음영(35↓)은 Risk-Off 구간이며, '
+                        '점수 계산 방식은 위의 오늘 점수와 같습니다.</p>', unsafe_allow_html=True)
+            hist = regime_history_series(factor_series)
+            if hist is None or hist.empty:
+                st.caption("히스토리를 그릴 만큼의 매크로 데이터가 모이지 않았습니다.")
+            else:
+                fh = go.Figure()
+                fh.add_trace(go.Scatter(x=hist.index, y=hist.values, name="레짐 점수",
+                                        line=dict(color=NAVY, width=2)))
+                fh.add_hrect(y0=65, y1=100, fillcolor="rgba(192,57,43,0.07)", line_width=0,
+                             annotation_text="Risk-On", annotation_position="top left")
+                fh.add_hrect(y0=0, y1=35, fillcolor="rgba(36,86,166,0.08)", line_width=0,
+                             annotation_text="Risk-Off", annotation_position="bottom left")
+                fh.add_hline(y=65, line_dash="dot", line_color=UP)
+                fh.add_hline(y=50, line_dash="dash", line_color="#B9BEC7")
+                fh.add_hline(y=35, line_dash="dot", line_color=DOWN)
+                fh.update_yaxes(range=[0, 100], title_text="레짐 점수")
+                st.plotly_chart(style_fig(fh, height=420, title="매크로 레짐 점수 히스토리"), width="stretch")
+                transitions = regime_transitions(hist)
+                if not transitions.empty:
+                    cur = transitions.iloc[-1]
+                    n_switch = max(len(transitions) - 1, 0)
+                    st.markdown(
+                        f'<div class="insight">현재 <b>{cur["국면"]}</b> 국면이 <b>{int(cur["지속일수"])}일째</b> '
+                        f'이어지고 있습니다 ({cur["시작일"]}부터). '
+                        f'표시 기간 동안 국면 전환은 <b>{n_switch}번</b> 있었습니다.</div>',
+                        unsafe_allow_html=True)
+                    st.markdown("##### 국면 전환 이력 (최근 10개 구간)")
+                    st.dataframe(transitions.tail(10).iloc[::-1], width="stretch", hide_index=True)
+                download_csv(hist.to_frame(), "📥 레짐 점수 히스토리 CSV", "regime_history.csv")
 
     st.markdown("---")
     st.markdown("### 글로벌 다중 자산 비교")
