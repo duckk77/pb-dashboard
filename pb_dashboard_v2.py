@@ -173,6 +173,12 @@ THEME_MAP = {
     "빅테크": ["AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"],
     "바이오": ["LLY", "NVO", "JNJ", "PFE", "MRK", "삼성바이오로직스", "셀트리온", "알테오젠", "유한양행"],
     "금융": ["JPM", "BAC", "GS", "MS", "KB금융", "신한지주", "하나금융지주", "메리츠금융지주"],
+    "자동차": ["현대차", "기아", "현대모비스", "TSLA", "GM", "F", "TM"],
+    "2차전지": ["LG에너지솔루션", "삼성SDI", "포스코퓨처엠", "에코프로비엠", "ALB", "TSLA"],
+    "조선·방산": ["HD현대중공업", "한화오션", "한화에어로스페이스", "삼성중공업", "LMT", "RTX"],
+    "에너지·소재": ["XOM", "CVX", "S-Oil", "POSCO홀딩스", "고려아연", "FCX"],
+    "플랫폼·게임": ["NAVER", "카카오", "크래프톤", "엔씨소프트", "넷마블", "NFLX"],
+    "소비·유통": ["WMT", "COST", "AMZN", "이마트", "신세계", "현대백화점"],
     "직접입력": [],
 }
 
@@ -484,6 +490,23 @@ def flow_indicators(df: pd.DataFrame) -> tuple:
     }
     return summary, out
 
+def dividend_yield_pct(info: dict):
+    """배당수익률을 % 단위로. 결측이면 NaN.
+
+    trailingAnnualDividendYield는 소수(0.02=2%)로 안정적이라 우선 사용한다.
+    dividendYield만 있으면 소수로 보되, 0.5(50%)를 넘으면 이미 % 단위
+    (예: 2.5=2.5%)로 들어온 값으로 판단한다 — Yahoo 응답 단위가 바뀐 적이 있다.
+    """
+    if not info:
+        return np.nan
+    v = info.get("trailingAnnualDividendYield")
+    if isinstance(v, (int, float)) and not np.isnan(v):
+        return float(v) * 100
+    v = info.get("dividendYield")
+    if isinstance(v, (int, float)) and not np.isnan(v):
+        return float(v) if abs(v) > 0.5 else float(v) * 100
+    return np.nan
+
 def screener_row_from_info(name: str, info: dict):
     """yfinance info dict -> 스크리너 1행. 정보가 부실하면 None.
 
@@ -504,7 +527,7 @@ def screener_row_from_info(name: str, info: dict):
         "returnOnEquity": _pct_field("returnOnEquity"),
         "revenueGrowth": _pct_field("revenueGrowth"),
         "earningsQuarterlyGrowth": _pct_field("earningsQuarterlyGrowth"),
-        "dividendYield": _pct_field("dividendYield") if info.get("dividendYield") is not None else 0.0,
+        "dividendYield": (lambda v: 0.0 if np.isnan(v) else v)(dividend_yield_pct(info)),
         "marketCap": info.get("marketCap", np.nan),
     }
 
@@ -533,6 +556,167 @@ def rank_screener(df: pd.DataFrame, factor_labels, factor_config: dict) -> tuple
     max_score = df_rank["합산 점수"].max(); min_score = df_rank["합산 점수"].min()
     df_rank["종합점수(100)"] = 100 * (max_score - df_rank["합산 점수"]) / max(max_score - min_score, 1e-9)
     return df_rank, rank_columns
+
+def valuation_row_from_info(name: str, info: dict, is_target: bool = False):
+    """yfinance info dict -> 밸류에이션 표 1행. 정보가 부실하면 None.
+
+    비율 지표는 소수(0.15)를 퍼센트(15)로 바꾼다. 값이 정확히 0인 경우도
+    유효한 값으로 유지한다(예전 코드는 0인 ROE·이익률을 결측 처리했다).
+    배당수익률 결측은 0이 아니라 NaN으로 둔다(무배당과 조회 실패 구분).
+    """
+    if not info or len(info) < 5:
+        return None
+    def _num(key):
+        v = info.get(key)
+        return float(v) if isinstance(v, (int, float)) and not np.isnan(v) else np.nan
+    def _pct_field(key):
+        v = _num(key)
+        return v * 100 if not np.isnan(v) else np.nan
+    mcap = _num("marketCap")
+    return {
+        "종목명": name,
+        "PER(TTM)": _num("trailingPE"),
+        "Fwd PER": _num("forwardPE"),
+        "PBR": _num("priceToBook"),
+        "PSR": _num("priceToSalesTrailing12Months"),
+        "ROE(%)": _pct_field("returnOnEquity"),
+        "영업이익률(%)": _pct_field("operatingMargins"),
+        "매출성장률(%)": _pct_field("revenueGrowth"),
+        "배당수익률(%)": dividend_yield_pct(info),
+        "시총(10억$)": mcap / 1e9 if not np.isnan(mcap) else np.nan,
+        "대상여부": "대상" if is_target else "피어",
+        "데이터 출처": "Yahoo info",
+    }
+
+def valuation_row_from_statements(name: str, market_cap, net_income, equity,
+                                  operating_income, revenue, is_target: bool = False):
+    """재무제표 수치 -> 밸류에이션 1행 (info 조회가 비었을 때의 실데이터 폴백).
+
+    PER=시총/순이익, PBR=시총/자기자본, ROE=순이익/자기자본,
+    영업이익률=영업이익/매출. 분모가 0·결측이면 해당 지표만 NaN.
+    전부 계산 불가하면 None.
+    """
+    def _f(v):
+        return float(v) if isinstance(v, (int, float)) and not np.isnan(v) else np.nan
+    mc, ni, eq = _f(market_cap), _f(net_income), _f(equity)
+    oi, rev = _f(operating_income), _f(revenue)
+    def _ratio(a, b):
+        return a / b if not (np.isnan(a) or np.isnan(b) or b == 0) else np.nan
+    row = {
+        "종목명": name,
+        "PER(TTM)": _ratio(mc, ni),
+        "Fwd PER": np.nan,  # 재무제표로는 추정 불가 — 비워 둔다
+        "PBR": _ratio(mc, eq),
+        "PSR": _ratio(mc, rev),
+        "ROE(%)": _ratio(ni, eq) * 100 if not np.isnan(_ratio(ni, eq)) else np.nan,
+        "영업이익률(%)": _ratio(oi, rev) * 100 if not np.isnan(_ratio(oi, rev)) else np.nan,
+        "매출성장률(%)": np.nan,
+        "배당수익률(%)": np.nan,
+        "시총(10억$)": mc / 1e9 if not np.isnan(mc) else np.nan,
+        "대상여부": "대상" if is_target else "피어",
+        "데이터 출처": "재무제표 계산(Yahoo)",
+    }
+    core = [row["PER(TTM)"], row["PBR"], row["ROE(%)"]]
+    return row if any(not np.isnan(v) for v in core) else None
+
+def summarize_valuation(vdf: pd.DataFrame, target: str) -> dict:
+    """대상 종목 vs 피어 중앙값 비교. 비교 불가 항목은 빼고 반환."""
+    out = {}
+    if vdf is None or vdf.empty or "종목명" not in vdf.columns:
+        return out
+    tgt = vdf[vdf["종목명"] == target]
+    peers = vdf[vdf["종목명"] != target]
+    if tgt.empty or peers.empty:
+        return out
+    for col in ["Fwd PER", "PER(TTM)", "PBR", "ROE(%)"]:
+        if col not in vdf.columns:
+            continue
+        t = pd.to_numeric(tgt[col], errors="coerce").iloc[0]
+        med = pd.to_numeric(peers[col], errors="coerce")
+        if col.endswith("PER") or col == "PBR":
+            med = med.where(med > 0)  # 음수 배수는 '싸다'가 아님
+            if not (t > 0):
+                continue
+        med = med.median()
+        if pd.notna(t) and pd.notna(med):
+            out[col] = (float(t), float(med))
+    return out
+
+def _statement_value(df, labels):
+    """재무제표 DataFrame에서 라벨 행의 최근(첫) 열 값. 없으면 NaN."""
+    try:
+        if df is None or df.empty:
+            return np.nan
+        for lab in labels:
+            if lab in df.index:
+                vals = pd.to_numeric(df.loc[lab], errors="coerce").dropna()
+                if not vals.empty:
+                    return float(vals.iloc[0])
+    except Exception:
+        pass
+    return np.nan
+
+def _fetch_one_fundamental(name: str, is_target: bool):
+    """종목 1개 펀더멘털. info 우선, 핵심 지표가 비면 재무제표로 보완."""
+    tk = yf.Ticker(get_yf_ticker(name))
+    row = None
+    try:
+        row = valuation_row_from_info(name, tk.info, is_target)
+    except Exception:
+        row = None
+    core_missing = row is None or all(
+        np.isnan(row[k]) for k in ["PER(TTM)", "PBR", "ROE(%)"])
+    if core_missing:
+        try:
+            mcap = np.nan
+            try:
+                mcap = float(tk.fast_info["market_cap"])
+            except Exception:
+                pass
+            if np.isnan(mcap) and row is not None and not np.isnan(row["시총(10억$)"]):
+                mcap = row["시총(10억$)"] * 1e9
+            inc, bal = tk.income_stmt, tk.balance_sheet
+            stmt = valuation_row_from_statements(
+                name, mcap,
+                _statement_value(inc, ["Net Income", "Net Income Common Stockholders"]),
+                _statement_value(bal, ["Stockholders Equity", "Total Equity Gross Minority Interest",
+                                       "Common Stock Equity"]),
+                _statement_value(inc, ["Operating Income", "Total Operating Income As Reported"]),
+                _statement_value(inc, ["Total Revenue", "Operating Revenue"]),
+                is_target)
+            if stmt is not None:
+                if row is None:
+                    return stmt
+                filled = False
+                for k, v in stmt.items():
+                    if k in row and isinstance(row[k], float) and np.isnan(row[k]) \
+                            and isinstance(v, float) and not np.isnan(v):
+                        row[k] = v; filled = True
+                if filled:
+                    row["데이터 출처"] = "Yahoo info+재무제표"
+        except Exception:
+            pass
+    return row
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_fundamentals(names: tuple, target: str):
+    """피어 펀더멘털 병렬 조회(1시간 캐시). 반환: (행 목록, 실패 종목 목록)."""
+    rows, failed = {}, []
+    if yf is None:
+        return [], list(names)
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = {ex.submit(_fetch_one_fundamental, n, n == target): n for n in names}
+        for fut in as_completed(futs):
+            n = futs[fut]
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r is None:
+                failed.append(n)
+            else:
+                rows[n] = r
+    return [rows[n] for n in names if n in rows], [n for n in names if n in failed]
 
 # 매크로 레짐 팩터 정의: (라벨, MACRO_DICT 키 또는 '구리/금', sign, weight)
 REGIME_FACTORS = [
@@ -981,44 +1165,40 @@ with tab3:
                     f3.update_yaxes(type="log")
                 st.plotly_chart(style_fig(f3, height=420, title=f"{t_a} · 최근 3년 주가"), width="stretch")
             st.markdown("#### 섹터 내 경쟁사 펀더멘털 비교")
-            pl = list(dict.fromkeys([t_a] + [s.strip() for s in pa.split(",") if s.strip()]))
-            res = []
-            failed_peers = []
+            st.markdown('<p class="section-note">출처: Yahoo Finance(info, 비면 재무제표로 계산해 표에 명시). '
+                        '음수 PER은 적자라 \'싸다\'는 뜻이 아니며, 산점도와 피어 중앙값에서 제외합니다. '
+                        '시총 단위는 10억 달러이며 국내 종목도 달러 환산값입니다.</p>', unsafe_allow_html=True)
+            pl = list(dict.fromkeys([t_a] + [x.strip() for x in pa.split(",") if x.strip()]))
             if yf is None:
                 st.warning("yfinance를 불러오지 못해 펀더멘털 비교를 할 수 없습니다.")
-            with st.spinner("펀더멘털 로딩 중..."):
-                for p in (pl if yf is not None else []):
-                    try:
-                        tk = yf.Ticker(get_yf_ticker(p)).info
-                        if not tk or len(tk) < 5:
-                            failed_peers.append(p)
-                            continue
-                        res.append({
-                            "종목명": p,
-                            "PER(TTM)": tk.get("trailingPE", np.nan),
-                            "Fwd PER": tk.get("forwardPE", np.nan),
-                            "PBR": tk.get("priceToBook", np.nan),
-                            "ROE(%)": (tk.get("returnOnEquity") or np.nan) * 100 if tk.get("returnOnEquity") else np.nan,
-                            "영업이익률(%)": (tk.get("operatingMargins") or np.nan) * 100 if tk.get("operatingMargins") else np.nan,
-                            "배당수익률(%)": (tk.get("dividendYield") or 0) * 100,
-                            "시총(10억$)": (tk.get("marketCap") or np.nan) / 1e9,
-                            "대상여부": "대상" if p == t_a else "피어",
-                        })
-                    except Exception:
-                        failed_peers.append(p)
+                res, failed_peers = [], pl
+            else:
+                with st.spinner("펀더멘털 로딩 중... (병렬 조회, 1시간 캐시)"):
+                    res, failed_peers = fetch_fundamentals(tuple(pl), t_a)
+            kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+            st.caption(f"조회 시각 {kst:%Y-%m-%d %H:%M} KST · 성공 {len(res)}/{len(pl)}종목")
             if failed_peers:
                 st.caption("조회 실패로 제외된 종목: " + ", ".join(failed_peers)
                            + " (해외 서버에서 Yahoo 조회가 간헐적으로 막힐 수 있습니다)")
             if res:
                 vdf = pd.DataFrame(res)
+                summary = summarize_valuation(vdf, t_a)
+                if summary:
+                    parts = []
+                    for col, (t, med) in summary.items():
+                        unit = "%" if col.endswith("(%)") else "배"
+                        rel = "높음" if t > med else "낮음"
+                        parts.append(f"{col} {t:,.2f}{unit} (피어 중앙값 {med:,.2f}{unit}보다 {rel})")
+                    st.markdown(f'<div class="insight"><b>{t_a}</b> — ' + " · ".join(parts) + "</div>",
+                                unsafe_allow_html=True)
                 st.dataframe(
                     vdf.set_index("종목명").drop(columns=["대상여부"]).round(2).style
-                    .background_gradient(subset=["ROE(%)", "영업이익률(%)"], cmap="Greens")
-                    .background_gradient(subset=["Fwd PER"], cmap="Reds"),
+                    .background_gradient(subset=["ROE(%)", "영업이익률(%)"], cmap="Greens"),
                     width="stretch",
                 )
-                # PER x ROE 산점도 (신규)
+                # PER x ROE 산점도: 양수 Fwd PER만 (음수=적자를 '싼 종목'으로 그리지 않음)
                 sdf = vdf.dropna(subset=["Fwd PER", "ROE(%)"]).copy()
+                sdf = sdf[sdf["Fwd PER"] > 0]
                 if len(sdf) >= 2:
                     # 시총이 비어 있으면 버블 크기가 깨지므로 중앙값/1로 채운다
                     sdf["시총(10억$)"] = sdf["시총(10억$)"].fillna(sdf["시총(10억$)"].median()).fillna(1).clip(lower=0.1)
@@ -1027,9 +1207,11 @@ with tab3:
                                     labels={"Fwd PER": "Forward PER (배)", "ROE(%)": "ROE (%)"})
                     fs.update_traces(textposition="top center", textfont=dict(size=10))
                     st.plotly_chart(style_fig(fs, height=460, title="밸류에이션 맵 — 싸면서(Fwd PER↓) 잘 버는(ROE↑) 종목 찾기"), width="stretch")
+                elif len(vdf) >= 2:
+                    st.caption("Fwd PER·ROE가 모두 있는 종목이 2개 미만이라 밸류에이션 맵은 생략했습니다.")
                 download_csv(vdf, "📥 밸류에이션 표 CSV", "valuation_peers.csv")
-            else:
-                st.warning("펀더멘털 데이터를 가져오지 못했습니다.")
+            elif yf is not None:
+                st.warning("펀더멘털 데이터를 가져오지 못했습니다. 잠시 후 다시 시도하거나 종목명을 티커로 바꿔 보세요.")
 
 
 # ---------------- [탭 4] 포트폴리오 ----------------
