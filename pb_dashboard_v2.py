@@ -4,6 +4,8 @@ PB 전문 투자 대시보드 v2 - 세련된 Private Banking 스타일 리디자
 필요 패키지: streamlit, FinanceDataReader, yfinance, plotly, pandas, numpy, pykrx
 """
 import datetime
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import pandas as pd
@@ -56,9 +58,11 @@ pio.templates["pb"] = go.layout.Template(
         colorway=PALETTE,
         xaxis=dict(gridcolor="#E6E8EC", linecolor="#D5D8DE", zerolinecolor="#E6E8EC", showgrid=True),
         yaxis=dict(gridcolor="#E6E8EC", linecolor="#D5D8DE", zerolinecolor="#E6E8EC", showgrid=True),
-        legend=dict(bgcolor="rgba(0,0,0,0)", orientation="h", y=1.08, x=0),
+        # 범례는 차트 아래에 둔다 — 제목/차트와 겹치는 문제 방지
+        legend=dict(bgcolor="rgba(0,0,0,0)", orientation="h", y=-0.16, x=0,
+                    font=dict(size=11), tracegroupgap=6),
         hovermode="x unified",
-        margin=dict(l=10, r=10, t=46, b=10),
+        margin=dict(l=54, r=18, t=56, b=78),
     )
 )
 pio.templates.default = "pb"
@@ -94,8 +98,26 @@ st.markdown(
         padding:14px 16px; border-top:1px solid #E6E8EC; border-right:1px solid #E6E8EC; border-bottom:1px solid #E6E8EC;
         font-size:14px; line-height:1.7; color:#1E2430;
     }
-    .section-note { color:#5B6472; font-size:13px; margin-top:-6px; }
+    .section-note { color:#5B6472; font-size:13px; margin-top:-6px; line-height:1.6; word-break:keep-all; }
     hr { border-color:#E6E8EC; }
+    /* --- 시인성: 글자 겹침/줄바꿈 방지 --- */
+    .block-container { padding-top:1.2rem; padding-bottom:2.5rem; }
+    h1, h2, h3, h4 { word-break:keep-all; line-height:1.35 !important; }
+    [data-testid="stMetric"] { min-height:86px; }
+    [data-testid="stMetricLabel"] p { white-space:normal !important; line-height:1.35; word-break:keep-all; }
+    [data-testid="stMetricValue"] { white-space:normal !important; overflow-wrap:anywhere; line-height:1.25; }
+    [data-testid="stMetricDelta"] { white-space:normal !important; line-height:1.3; }
+    .stTabs [data-baseweb="tab-list"] { flex-wrap:wrap; row-gap:6px; }
+    .stTabs [data-baseweb="tab"] p { white-space:normal; word-break:keep-all; line-height:1.3; }
+    [data-testid="stDataFrame"] { font-size:13px; }
+    .insight { word-break:keep-all; overflow-wrap:anywhere; margin-bottom:10px; }
+    @media (max-width: 768px) {
+        .hero { padding:18px 18px 16px; }
+        .hero h1 { font-size:21px; }
+        .hero p { font-size:12.5px; line-height:1.55; }
+        [data-testid="stMetricValue"] { font-size:16px; }
+        [data-testid="stMetric"] { min-height:74px; padding:9px 10px; }
+    }
     </style>
     <div class="hero">
       <h1>◆ PB 전문 투자 대시보드 <span class="gold">— Private View</span></h1>
@@ -282,11 +304,30 @@ def perf_stats(prices: pd.Series, periods_per_year: int = 252) -> dict:
     }
 
 def style_fig(fig, height=560, title=None):
-    fig.update_layout(template="pb", height=height, hovermode="x unified",
-                      legend=dict(orientation="h", y=1.08, x=0))
+    """모든 차트 공통 스타일. 범례는 차트 아래, 제목은 왼쪽 위로 분리해 겹침 방지."""
+    fig.update_layout(
+        template="pb", height=height, hovermode="x unified",
+        legend=dict(orientation="h", y=-0.16, x=0, font=dict(size=11), tracegroupgap=6),
+        margin=dict(l=54, r=18, t=56, b=78),
+    )
+    fig.update_xaxes(automargin=True, tickfont=dict(size=11))
+    fig.update_yaxes(automargin=True, tickfont=dict(size=11))
     if title:
-        fig.update_layout(title=dict(text=title, x=0, font=dict(size=15, color=NAVY)))
+        fig.update_layout(title=dict(text=title, x=0, xanchor="left", y=0.98,
+                                     font=dict(size=15, color=NAVY)))
     return fig
+
+def metric_row(items, per_row=3):
+    """지표 카드를 한 줄에 per_row개씩 나눠 모바일에서도 글자가 겹치지 않게 표시.
+    items: [(label, value), ...] 또는 [(label, value, delta), ...]"""
+    for i in range(0, len(items), per_row):
+        chunk = items[i:i + per_row]
+        cols = st.columns(len(chunk))
+        for col, item in zip(cols, chunk):
+            if len(item) == 3:
+                col.metric(item[0], item[1], delta=item[2])
+            else:
+                col.metric(item[0], item[1])
 
 def download_csv(df: pd.DataFrame, label: str, filename: str):
     st.download_button(label, df.to_csv().encode("utf-8-sig"),
@@ -294,6 +335,243 @@ def download_csv(df: pd.DataFrame, label: str, filename: str):
 
 def pct(x, digits=2):
     return "—" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x*100:+.{digits}f}%"
+
+# ============================================================
+# 2-1. 매크로 레짐 / 민감도 / 수급 프록시 — 순수 계산 함수
+# (Streamlit 없이 단위 테스트 가능하게 분리)
+# ============================================================
+def zscore_percentile(series: pd.Series, window: int = 252) -> dict:
+    """최근 window 구간에서 마지막 값의 z-score와 백분위(0~100)."""
+    s = pd.Series(series).dropna()
+    if len(s) < 20:
+        return {}
+    tail = s.tail(window)
+    last = float(tail.iloc[-1])
+    mu, sd = float(tail.mean()), float(tail.std())
+    z = (last - mu) / sd if sd > 0 else 0.0
+    pctile = float((tail <= last).mean() * 100)
+    return {"last": last, "z": float(z), "percentile": pctile, "n": len(tail)}
+
+def compute_regime_score(factors: dict) -> tuple:
+    """매크로 레짐 점수 0~100 (50=중립, 높을수록 Risk-On).
+
+    factors: {라벨: (series, sign, weight)}
+      sign=+1 이면 지표 상승이 Risk-On, -1 이면 지표 상승이 Risk-Off.
+    각 팩터 기여도는 sign*z 를 [-2.5, 2.5]로 클리핑해 가중평균한다.
+    반환: (score, detail DataFrame)
+    """
+    rows, weighted, wsum = [], 0.0, 0.0
+    for label, (series, sign, weight) in factors.items():
+        st_ = zscore_percentile(series)
+        if not st_:
+            continue
+        contrib = float(np.clip(sign * st_["z"], -2.5, 2.5) / 2.5)  # -1..1
+        weighted += contrib * weight
+        wsum += weight
+        rows.append({
+            "지표": label, "현재값": round(st_["last"], 3),
+            "z-score": round(st_["z"], 2), "백분위(%)": round(st_["percentile"], 1),
+            "방향": "상승=Risk-On" if sign > 0 else "상승=Risk-Off",
+            "기여도": round(contrib, 3), "가중치": weight,
+        })
+    if wsum == 0:
+        return None, pd.DataFrame(rows)
+    score = 50 + 50 * (weighted / wsum)
+    return float(score), pd.DataFrame(rows)
+
+def regime_label(score) -> str:
+    if score is None:
+        return "판단 불가"
+    if score >= 65:
+        return "Risk-On (위험 선호)"
+    if score >= 55:
+        return "약한 Risk-On"
+    if score > 45:
+        return "중립"
+    if score > 35:
+        return "약한 Risk-Off"
+    return "Risk-Off (위험 회피)"
+
+def macro_sensitivity(stock_prices: pd.Series, macro_series: dict,
+                      transforms: dict = None) -> pd.DataFrame:
+    """종목 일별 수익률을 각 매크로 변화에 단변량 회귀한 민감도 표.
+
+    macro_series: {라벨: 가격/수준 시리즈}
+    transforms:   {라벨: 'pct'|'diff'} — 금리·스프레드는 'diff'(변화폭),
+                  가격형 지표는 'pct'(변화율)가 기본.
+    베타 해석: 매크로가 1단위(pct면 1%, diff면 1%p) 움직일 때 종목 수익률(%p).
+    """
+    transforms = transforms or {}
+    stock_ret = pd.Series(stock_prices).pct_change()
+    rows = []
+    for label, series in macro_series.items():
+        s = pd.Series(series).dropna()
+        if len(s) < 30:
+            continue
+        change = s.diff() if transforms.get(label) == "diff" else s.pct_change()
+        joined = pd.concat([stock_ret.rename("y"), change.rename("x")], axis=1).dropna()
+        if len(joined) < 30 or joined["x"].std() == 0:
+            continue
+        x, y = joined["x"].values, joined["y"].values
+        beta, alpha = np.polyfit(x, y, 1)
+        corr = float(np.corrcoef(x, y)[0, 1])
+        rows.append({
+            "매크로": label,
+            "베타": round(float(beta), 4),
+            "상관계수": round(corr, 3),
+            "R²": round(corr ** 2, 3),
+            "1σ 충격 시 예상수익률(%)": round(float(beta * joined["x"].std() * 100), 2),
+            "관측수": len(joined),
+        })
+    return pd.DataFrame(rows).sort_values("R²", ascending=False).reset_index(drop=True) if rows else pd.DataFrame()
+
+def lead_lag_correlation(stock_prices: pd.Series, macro_series: pd.Series,
+                         transform: str = "pct", max_lag: int = 20) -> pd.DataFrame:
+    """선행-후행 상관 곡선. lag>0 = 매크로가 lag일 먼저 움직인 경우의 상관."""
+    stock_ret = pd.Series(stock_prices).pct_change()
+    s = pd.Series(macro_series).dropna()
+    change = s.diff() if transform == "diff" else s.pct_change()
+    rows = []
+    for lag in range(-max_lag, max_lag + 1):
+        joined = pd.concat([stock_ret.rename("y"), change.shift(lag).rename("x")], axis=1).dropna()
+        corr = float(joined["y"].corr(joined["x"])) if len(joined) >= 30 else np.nan
+        rows.append({"lag(일)": lag, "상관계수": round(corr, 3) if not np.isnan(corr) else np.nan})
+    return pd.DataFrame(rows)
+
+def flow_indicators(df: pd.DataFrame) -> tuple:
+    """수급 프록시 지표. 반환: (요약 dict, 지표 시계열 DataFrame).
+
+    OBV(누적 거래량 방향), MFI14(거래량 가중 RSI), CMF20(Chaikin Money Flow),
+    RVOL(거래량/20일 평균), 롤링 VWAP20 괴리율, A/D 라인.
+    실제 투자자별 수급이 아니라 가격·거래량에서 추정한 프록시다.
+    """
+    if df is None or df.empty or "Close" not in df.columns or "Volume" not in df.columns:
+        return {}, pd.DataFrame()
+    d = df.copy()
+    close, vol = d["Close"].astype(float), d["Volume"].astype(float).fillna(0)
+    high = d["High"].astype(float) if "High" in d.columns else close
+    low = d["Low"].astype(float) if "Low" in d.columns else close
+    out = pd.DataFrame(index=d.index)
+    out["OBV"] = (np.sign(close.diff()).fillna(0) * vol).cumsum()
+    tp = (high + low + close) / 3.0
+    raw_flow = tp * vol
+    pos = raw_flow.where(tp.diff() > 0, 0.0).rolling(14).sum()
+    neg = raw_flow.where(tp.diff() < 0, 0.0).rolling(14).sum()
+    # 하락 자금흐름이 0인 구간(전부 상승일)은 MFI=100, 양쪽 다 0이면 중립 50
+    # 전부 상승 구간이면 neg=0 -> MFI 100, 전부 하락이면 pos=0 -> MFI 0 (NaN 방지)
+    mfi = 100 - 100 / (1 + pos / neg.replace(0, np.nan))
+    mfi = mfi.where(~((neg == 0) & (pos > 0)), 100.0)
+    mfi = mfi.where(~((pos == 0) & (neg > 0)), 0.0)
+    out["MFI14"] = mfi
+    out.loc[(neg == 0) & (pos > 0), "MFI14"] = 100.0
+    out.loc[(neg == 0) & (pos == 0), "MFI14"] = 50.0
+    rng = (high - low).replace(0, np.nan)
+    mfv = ((close - low) - (high - close)) / rng * vol
+    out["CMF20"] = mfv.rolling(20).sum() / vol.rolling(20).sum().replace(0, np.nan)
+    out["AD"] = mfv.fillna(0).cumsum()
+    out["RVOL"] = vol / vol.rolling(20).mean().replace(0, np.nan)
+    out["VWAP20"] = (tp * vol).rolling(20).sum() / vol.rolling(20).sum().replace(0, np.nan)
+    out["VWAP괴리(%)"] = (close / out["VWAP20"] - 1) * 100
+    last = out.iloc[-1]
+    obv_20 = out["OBV"].iloc[-1] - out["OBV"].iloc[-21] if len(out) > 21 else np.nan
+    avg_vol = float(vol.tail(20).mean()) if len(vol) >= 1 else np.nan
+    summary = {
+        "OBV_20일변화(평균거래량배)": float(obv_20 / avg_vol) if avg_vol and not np.isnan(obv_20) else np.nan,
+        "MFI14": float(last["MFI14"]) if not np.isnan(last["MFI14"]) else np.nan,
+        "CMF20": float(last["CMF20"]) if not np.isnan(last["CMF20"]) else np.nan,
+        "RVOL": float(last["RVOL"]) if not np.isnan(last["RVOL"]) else np.nan,
+        "VWAP괴리(%)": float(last["VWAP괴리(%)"]) if not np.isnan(last["VWAP괴리(%)"]) else np.nan,
+    }
+    return summary, out
+
+def screener_row_from_info(name: str, info: dict):
+    """yfinance info dict -> 스크리너 1행. 정보가 부실하면 None.
+
+    비율 지표(ROE 등)는 소수(0.15)를 퍼센트(15)로 바꾼다.
+    값이 정확히 0인 경우도 유효한 값으로 유지한다(예전 코드는 0을 결측 처리).
+    """
+    if not info or len(info) < 5:
+        return None
+    def _pct_field(key):
+        v = info.get(key)
+        return float(v) * 100 if isinstance(v, (int, float)) and not np.isnan(v) else np.nan
+    return {
+        "종목명": name,
+        "forwardPE": info.get("forwardPE", np.nan),
+        "priceToBook": info.get("priceToBook", np.nan),
+        "priceToSalesTrailing12Months": info.get("priceToSalesTrailing12Months", np.nan),
+        "enterpriseToEbitda": info.get("enterpriseToEbitda", np.nan),
+        "returnOnEquity": _pct_field("returnOnEquity"),
+        "revenueGrowth": _pct_field("revenueGrowth"),
+        "earningsQuarterlyGrowth": _pct_field("earningsQuarterlyGrowth"),
+        "dividendYield": _pct_field("dividendYield") if info.get("dividendYield") is not None else 0.0,
+        "marketCap": info.get("marketCap", np.nan),
+    }
+
+# 밸류에이션 배수: 0 이하(적자·자본잠식 등)는 '싸다'가 아니라 비교 불가로 본다
+_NONPOSITIVE_AS_MISSING = {"forwardPE", "priceToBook",
+                           "priceToSalesTrailing12Months", "enterpriseToEbitda"}
+
+def rank_screener(df: pd.DataFrame, factor_labels, factor_config: dict) -> tuple:
+    """팩터별 등수를 합산한 종합 랭킹. 반환: (랭킹 DataFrame, 등수 컬럼 목록).
+
+    결측·비교 불가 값은 해당 팩터 최하위 등수를 받는다(999 같은 임의값으로
+    채우지 않음). 종합점수(100)는 합산 점수를 0~100으로 환산한 값이다.
+    """
+    df_rank = df.copy()
+    rank_columns = []
+    for f in factor_labels:
+        fn = factor_config[f]["field"]; is_asc = factor_config[f]["ascending"]
+        col_n = f"{f.split(' ')[0]} 등수"
+        series = pd.to_numeric(df_rank[fn], errors="coerce")
+        if fn in _NONPOSITIVE_AS_MISSING:
+            series = series.where(series > 0)
+        df_rank[col_n] = series.rank(ascending=is_asc, method="min", na_option="bottom")
+        rank_columns.append(col_n)
+    df_rank["합산 점수"] = df_rank[rank_columns].sum(axis=1)
+    df_rank["종합 순위"] = df_rank["합산 점수"].rank(ascending=True, method="min").astype(int)
+    max_score = df_rank["합산 점수"].max(); min_score = df_rank["합산 점수"].min()
+    df_rank["종합점수(100)"] = 100 * (max_score - df_rank["합산 점수"]) / max(max_score - min_score, 1e-9)
+    return df_rank, rank_columns
+
+# 매크로 레짐 팩터 정의: (라벨, MACRO_DICT 키 또는 '구리/금', sign, weight)
+REGIME_FACTORS = [
+    ("VIX", "VIX (공포지수)", -1, 1.0),
+    ("달러인덱스 DXY", "달러 인덱스 (DXY)", -1, 0.8),
+    ("미국 10년물 금리", "미국 10년물 국채금리", -1, 0.7),
+    ("장단기 금리차 10Y-2Y", "미국 10Y-2Y 장단기 금리차", +1, 0.8),
+    ("하이일드 스프레드", "미국 하이일드 스프레드", -1, 1.0),
+    ("WTI 원유", "WTI 원유", +1, 0.6),
+    ("금", "금 (Gold)", -1, 0.6),
+    ("구리/금 비율", "구리/금", +1, 0.9),
+    ("원/달러 환율", "원/달러 환율", -1, 0.8),
+    ("필라델피아 반도체 SOX", "필라델피아 반도체 지수", +1, 0.8),
+]
+
+# 탭2 프리셋: 주식과 매크로를 연관 지어 한 번에 세팅
+MACRO_PRESETS = {
+    "직접 설정": ("삼성전자, NVDA",
+                  ["미국 10년물 국채금리", "미국 10Y-2Y 장단기 금리차", "원/달러 환율"],
+                  "주식과 매크로를 직접 골라 겹쳐 봅니다."),
+    "금리 민감주 (성장주 vs 금리)": ("NVDA, AAPL, MSFT",
+                  ["미국 10년물 국채금리", "미국 2년물 국채금리", "미국 10Y-2Y 장단기 금리차", "미국 하이일드 스프레드"],
+                  "금리가 오르면 밸류에이션 부담이 큰 성장주가 어떻게 반응하는지 봅니다."),
+    "반도체 사이클": ("NVDA, 삼성전자, SK하이닉스",
+                  ["필라델피아 반도체 지수", "대만 가권 지수 (TSMC 중심)", "달러 인덱스 (DXY)", "원/달러 환율"],
+                  "SOX·대만 지수와 국내외 반도체주가 같은 사이클로 움직이는지 봅니다."),
+    "환율 수혜 (수출주)": ("삼성전자, 현대차, 기아",
+                  ["원/달러 환율", "달러 인덱스 (DXY)"],
+                  "원화 약세(환율 상승)가 수출주 실적 기대와 어떻게 연결되는지 봅니다."),
+    "환율 피해 · 내수주": ("NAVER, 카카오",
+                  ["원/달러 환율", "한국 3년물 국채금리"],
+                  "환율 상승이 내수·플랫폼주에 부담으로 작용하는 구간을 봅니다."),
+    "원자재 연동 (에너지·소재)": ("XOM, S-Oil, POSCO홀딩스",
+                  ["WTI 원유", "브렌트유 (Brent)", "구리 (Copper)", "금 (Gold)"],
+                  "유가·구리 가격이 에너지·소재주와 얼마나 같이 움직이는지 봅니다."),
+    "위기 · 안전자산": ("삼성전자, NVDA",
+                  ["VIX (공포지수)", "MOVE 인덱스 (채권 변동성)", "금 (Gold)", "미국 하이일드 스프레드", "달러 인덱스 (DXY)"],
+                  "공포지표가 튈 때 주식이 얼마나 빠지는지, 안전자산이 버티는지 봅니다."),
+}
 
 
 # ============================================================
@@ -346,14 +624,15 @@ with tab1:
             # --- KPI 카드 (신규) ---
             stats = perf_stats(df_raw["Close"])
             if stats:
-                k1, k2, k3, k4, k5, k6 = st.columns(6)
-                k1.metric("현재가", f"{stats['last']:,.2f}")
-                k2.metric("기간 수익률", pct(stats["total_return"]))
-                k3.metric("연환산 변동성", pct(stats["vol"], 1).replace("+", ""))
-                k4.metric("샤프 지수", f"{stats['sharpe']:.2f}" if not np.isnan(stats["sharpe"]) else "—")
-                k5.metric("최대 낙폭 (MDD)", pct(stats["mdd"]))
                 pos = (stats["last"] - stats["low_52w_proxy"]) / max(stats["high_52w_proxy"] - stats["low_52w_proxy"], 1e-9)
-                k6.metric("최근 1년 고점 대비 위치", f"{pos*100:.0f}%")
+                metric_row([
+                    ("현재가", f"{stats['last']:,.2f}"),
+                    ("기간 수익률", pct(stats["total_return"])),
+                    ("연환산 변동성", pct(stats["vol"], 1).replace("+", "")),
+                    ("샤프 지수", f"{stats['sharpe']:.2f}" if not np.isnan(stats["sharpe"]) else "—"),
+                    ("최대 낙폭 (MDD)", pct(stats["mdd"])),
+                    ("최근 1년 범위 내 위치", f"{pos*100:.0f}%"),
+                ], per_row=3)
 
             # --- 자동 신호 요약 (신규) ---
             signals = []
@@ -410,17 +689,112 @@ with tab1:
                 fig.update_yaxes(type="log", row=1, col=1)
             fig.update_layout(xaxis_rangeslider_visible=False)
             st.plotly_chart(style_fig(fig, height=820, title=f"{target_t1} · {freq_option}"), width="stretch")
+
+            # --- 수급 프록시 패널 (신규) ---
+            st.markdown("#### 수급 프록시 패널")
+            st.markdown('<p class="section-note">실제 투자자별 수급이 아니라 가격·거래량에서 추정한 프록시입니다. '
+                        'OBV는 거래량 방향 누적, MFI는 거래량 가중 RSI, CMF는 종가 위치 기반 자금 흐름, '
+                        'RVOL은 20일 평균 대비 거래량 배수, VWAP 괴리는 20일 거래량가중 평균가 대비 위치입니다.</p>',
+                        unsafe_allow_html=True)
+            flow_summary, flow_df = flow_indicators(df_raw)
+            if not flow_summary:
+                st.info("거래량 데이터가 없어 수급 프록시를 계산할 수 없습니다. (지수·매크로 지표는 거래량이 없습니다)")
+            else:
+                def _fmt(v, fmt="{:.2f}"):
+                    return "—" if v is None or (isinstance(v, float) and np.isnan(v)) else fmt.format(v)
+                metric_row([
+                    ("OBV 20일 변화", _fmt(flow_summary["OBV_20일변화(평균거래량배)"], "{:+.1f}배")),
+                    ("MFI (14일)", _fmt(flow_summary["MFI14"], "{:.0f}")),
+                    ("CMF (20일)", _fmt(flow_summary["CMF20"], "{:+.3f}")),
+                    ("거래량 급증률 RVOL", _fmt(flow_summary["RVOL"], "{:.2f}배")),
+                    ("VWAP 괴리율", _fmt(flow_summary["VWAP괴리(%)"], "{:+.2f}%")),
+                ], per_row=3)
+                flow_tail = flow_df.tail(250)
+                ff = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                                   row_heights=[0.55, 0.45], vertical_spacing=0.08)
+                obv_norm = flow_tail["OBV"] / flow_tail["OBV"].abs().max() * 100 if flow_tail["OBV"].abs().max() else flow_tail["OBV"]
+                ff.add_trace(go.Scatter(x=flow_tail.index, y=obv_norm, name="OBV (정규화)",
+                                        line=dict(color=TEAL, width=1.8)), 1, 1)
+                ff.add_trace(go.Scatter(x=flow_tail.index, y=flow_tail["MFI14"], name="MFI14",
+                                        line=dict(color=NAVY, width=1.6)), 2, 1)
+                ff.add_trace(go.Scatter(x=flow_tail.index, y=flow_tail["CMF20"] * 100, name="CMF20 ×100",
+                                        line=dict(color=GOLD, width=1.6)), 2, 1)
+                ff.add_hline(y=80, line_dash="dash", line_color=UP, row=2, col=1)
+                ff.add_hline(y=20, line_dash="dash", line_color=DOWN, row=2, col=1)
+                ff.add_hline(y=0, line_color="#B9BEC7", row=2, col=1)
+                st.plotly_chart(style_fig(ff, height=460, title=f"{target_t1} 수급 프록시 (최근 250일)"), width="stretch")
             download_csv(df, "📥 분석 데이터 CSV 다운로드", f"{target_t1}_analysis.csv")
 
 # ---------------- [탭 2] 글로벌 비교 ----------------
 with tab2:
+    # --- 매크로 레짐 관제 (신규) ---
+    st.markdown("### 매크로 레짐 관제 — 지금은 Risk-On인가, Risk-Off인가")
+    st.markdown('<p class="section-note">VIX·달러·금리·신용스프레드·원자재·환율·반도체 지수를 최근 1년 분포에서 '
+                '어디에 있는지(z-score)로 바꿔 하나의 점수로 합칩니다. 50이 중립, 높을수록 위험 선호, 낮을수록 위험 회피입니다.</p>',
+                unsafe_allow_html=True)
+    if st.checkbox("레짐 점수 불러오기", value=True, key="t2_regime_on"):
+        with st.spinner("매크로 지표 조회 중..."):
+            regime_start = pd.Timestamp.now() - pd.Timedelta(days=1095)
+            factor_series = {}
+            copper = gold = None
+            for label, macro_key, sign, weight in REGIME_FACTORS:
+                if macro_key == "구리/금":
+                    continue
+                d = fetch_data(macro_key, regime_start)
+                if d is not None and not d.empty:
+                    factor_series[label] = (d["Close"], sign, weight)
+                    if macro_key == "구리 (Copper)":
+                        copper = d["Close"]
+                    if macro_key == "금 (Gold)":
+                        gold = d["Close"]
+            if copper is None:
+                d = fetch_data("구리 (Copper)", regime_start)
+                copper = d["Close"] if d is not None and not d.empty else None
+            if copper is not None and gold is not None:
+                ratio = (copper / gold).dropna()
+                if len(ratio) >= 20:
+                    factor_series["구리/금 비율"] = (ratio, +1, 0.9)
+            regime_score, regime_detail = compute_regime_score(factor_series)
+        if regime_score is None:
+            st.warning("매크로 지표를 불러오지 못해 레짐 점수를 계산할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+        else:
+            rc1, rc2 = st.columns([1, 2])
+            with rc1:
+                gauge = go.Figure(go.Indicator(
+                    mode="gauge+number", value=round(regime_score, 1),
+                    title={"text": f"레짐 점수<br>{regime_label(regime_score)}"},
+                    gauge={"axis": {"range": [0, 100]}, "bar": {"color": NAVY},
+                           "steps": [{"range": [0, 35], "color": "#DCE6F2"},
+                                     {"range": [35, 65], "color": "#EDEFF3"},
+                                     {"range": [65, 100], "color": "#F2DCDC"}]}))
+                st.plotly_chart(style_fig(gauge, height=300), width="stretch")
+            with rc2:
+                if not regime_detail.empty:
+                    contrib_sorted = regime_detail.sort_values("기여도")
+                    fb2 = go.Figure(go.Bar(
+                        x=contrib_sorted["기여도"], y=contrib_sorted["지표"], orientation="h",
+                        marker_color=np.where(contrib_sorted["기여도"] >= 0, UP, DOWN)))
+                    fb2.add_vline(x=0, line_color="#5B6472")
+                    st.plotly_chart(style_fig(fb2, height=340, title="팩터별 기여도 (오른쪽=Risk-On 쪽)"), width="stretch")
+            if not regime_detail.empty:
+                st.dataframe(regime_detail, width="stretch", hide_index=True)
+            missing = [label for label, *_ in REGIME_FACTORS if label not in factor_series]
+            if missing:
+                st.caption("조회 실패로 제외된 지표: " + ", ".join(missing))
+
+    st.markdown("---")
     st.markdown("### 글로벌 다중 자산 비교")
-    st.markdown('<p class="section-note">왼쪽 축은 주식, 오른쪽 축은 매크로 지표. 정규화 모드에서는 출발점을 0%로 통일합니다.</p>', unsafe_allow_html=True)
+    st.markdown('<p class="section-note">프리셋을 고르면 주식과 연관 매크로가 한 번에 세팅됩니다. '
+                '왼쪽 축은 주식, 오른쪽 축은 매크로 지표이며 정규화 모드에서는 출발점을 0%로 통일합니다.</p>', unsafe_allow_html=True)
+    preset_name = st.selectbox("매크로-주식 연관 프리셋", list(MACRO_PRESETS.keys()), key="t2_preset")
+    preset_stocks, preset_macros, preset_desc = MACRO_PRESETS[preset_name]
+    st.markdown(f'<div class="insight"><b>{preset_name}</b> — {preset_desc}</div>', unsafe_allow_html=True)
     c3, c4 = st.columns([1, 4])
     with c3:
-        l_in = st.text_input("좌측 Y축 (주식, 쉼표 구분)", "삼성전자, NVDA", key="t2_l")
+        l_in = st.text_input("좌측 Y축 (주식, 쉼표 구분)", preset_stocks, key=f"t2_l_{preset_name}")
         r_in = st.multiselect("우측 Y축 (매크로 지표)", options=list(MACRO_DICT.keys()),
-                               default=["미국 10년물 국채금리", "미국 10Y-2Y 장단기 금리차", "원/달러 환율"], key="t2_r")
+                               default=[m for m in preset_macros if m in MACRO_DICT],
+                               key=f"t2_r_{preset_name}")
         norm = st.checkbox("정규화(%) — 출발점 통일", True, key="t2_norm")
         cp = st.slider("조회 기간(일)", 30, 3650, 1095, key="t2_p")
     with c4:
@@ -459,7 +833,10 @@ with tab2:
             if m_df.shape[1] > 1:
                 cm = m_df.pct_change().corr()
                 fc = go.Figure(go.Heatmap(z=cm.values, x=cm.columns, y=cm.columns, colorscale="RdBu",
-                                          zmin=-1, zmax=1, text=np.round(cm.values, 2), texttemplate="%{text}"))
+                                          zmin=-1, zmax=1, text=np.round(cm.values, 2), texttemplate="%{text}",
+                                          colorbar=dict(thickness=12, len=0.85)))
+                fc.update_xaxes(tickangle=-30, tickfont=dict(size=10))
+                fc.update_yaxes(tickfont=dict(size=10))
                 st.plotly_chart(style_fig(fc, height=440, title="일별 수익률 상관관계"), width="stretch")
 
     st.markdown("---")
@@ -509,6 +886,81 @@ with tab2:
             else:
                 st.warning("두 지표의 교집합 데이터가 충분하지 않습니다. 티커를 확인해 주세요.")
 
+    # --- 종목의 매크로 민감도 + 선행-후행 상관 (신규, tab2 하단) ---
+    st.markdown("---")
+    st.markdown("### 종목의 매크로 민감도 — 어떤 매크로에 얼마나 흔들리는가")
+    st.markdown('<p class="section-note">종목 일별 수익률을 각 매크로 변화에 회귀한 베타입니다. '
+                '금리·스프레드는 변화폭(%p), 나머지는 변화율(%) 기준입니다. '
+                'R²가 높을수록 그 매크로로 종목 움직임을 더 설명할 수 있다는 뜻입니다.</p>', unsafe_allow_html=True)
+    sc1, sc2 = st.columns([1, 4])
+    with sc1:
+        sens_target = st.text_input("민감도를 볼 종목/티커", "NVDA", key="t2_sens_target")
+        sens_days = st.slider("민감도 조회 기간(일)", 180, 1825, 1095, step=30, key="t2_sens_days")
+        sens_run = st.button("매크로 민감도 계산", type="primary", key="t2_sens_run")
+        leadlag_macro = st.selectbox(
+            "선행-후행 상관을 볼 매크로",
+            ["미국 10년물 국채금리", "달러 인덱스 (DXY)", "VIX (공포지수)", "WTI 원유",
+             "필라델피아 반도체 지수", "원/달러 환율", "미국 하이일드 스프레드"],
+            key="t2_leadlag_macro")
+    with sc2:
+        if sens_run:
+            sens_start = pd.Timestamp.now() - pd.Timedelta(days=sens_days)
+            stock_df = fetch_data(sens_target, sens_start)
+            if stock_df is None or stock_df.empty:
+                st.warning(f"'{sens_target}' 데이터를 불러오지 못했습니다. 티커를 확인해 주세요.")
+            else:
+                sens_defs = [
+                    ("미국 10년물 금리", "미국 10년물 국채금리", "diff"),
+                    ("달러인덱스 DXY", "달러 인덱스 (DXY)", "pct"),
+                    ("VIX", "VIX (공포지수)", "pct"),
+                    ("WTI 원유", "WTI 원유", "pct"),
+                    ("필라델피아 반도체 SOX", "필라델피아 반도체 지수", "pct"),
+                    ("원/달러 환율", "원/달러 환율", "pct"),
+                    ("하이일드 스프레드", "미국 하이일드 스프레드", "diff"),
+                    ("금", "금 (Gold)", "pct"),
+                ]
+                macro_map, transform_map = {}, {}
+                with st.spinner("매크로 지표 조회 중..."):
+                    for label, macro_key, tr in sens_defs:
+                        d = fetch_data(macro_key, sens_start)
+                        if d is not None and not d.empty:
+                            macro_map[label] = d["Close"]
+                            transform_map[label] = tr
+                sens_df = macro_sensitivity(stock_df["Close"], macro_map, transform_map)
+                if sens_df.empty:
+                    st.warning("민감도를 계산할 매크로 데이터가 부족합니다.")
+                else:
+                    st.dataframe(sens_df, width="stretch", hide_index=True)
+                    top = sens_df.iloc[0]
+                    direction = "같은 방향" if top["베타"] > 0 else "반대 방향"
+                    st.markdown(
+                        f'<div class="insight"><b>{sens_target}</b>는 최근 기간 <b>{top["매크로"]}</b>와 가장 강하게 연결됐습니다 '
+                        f'(R² {top["R²"]:.3f}, 상관 {top["상관계수"]:+.2f}, {direction}). '
+                        f'그 지표가 평소 변동폭(1σ)만큼 움직이면 종목은 약 {top["1σ 충격 시 예상수익률(%)"]:+.2f}% 움직이는 경향이 있었습니다. '
+                        '단변량 회귀이므로 인과관계로 단정하지 마세요.</div>', unsafe_allow_html=True)
+                    download_csv(sens_df, "📥 민감도 표 CSV", f"{sens_target}_macro_sensitivity.csv")
+                # 선행-후행 상관
+                ll_df_raw = fetch_data(leadlag_macro, sens_start)
+                if ll_df_raw is not None and not ll_df_raw.empty:
+                    ll_transform = "diff" if leadlag_macro in ("미국 10년물 국채금리", "미국 하이일드 스프레드") else "pct"
+                    ll = lead_lag_correlation(stock_df["Close"], ll_df_raw["Close"], ll_transform, max_lag=20)
+                    if not ll.empty and ll["상관계수"].notna().any():
+                        best = ll.loc[ll["상관계수"].abs().idxmax()]
+                        fl = go.Figure(go.Bar(x=ll["lag(일)"], y=ll["상관계수"],
+                                              marker_color=np.where(ll["lag(일)"] == best["lag(일)"], UP, NAVY2)))
+                        fl.add_hline(y=0, line_color="#5B6472")
+                        fl.update_xaxes(title_text="lag (일) — 양수면 매크로가 먼저 움직임")
+                        fl.update_yaxes(title_text="상관계수")
+                        st.plotly_chart(style_fig(fl, height=420,
+                                                  title=f"{sens_target} vs {leadlag_macro} 선행-후행 상관"),
+                                        width="stretch")
+                        lag_txt = (f"매크로가 약 {int(best['lag(일)'])}일 먼저 움직일 때" if best["lag(일)"] > 0 else
+                                   f"종목이 약 {int(-best['lag(일)'])}일 먼저 움직일 때" if best["lag(일)"] < 0 else
+                                   "같은 날 움직일 때")
+                        st.markdown(f'<div class="insight">가장 강한 연결은 {lag_txt} 나타났습니다 '
+                                    f'(상관 {best["상관계수"]:+.2f}). 우연일 수 있으니 다른 기간에서도 유지되는지 확인하세요.</div>',
+                                    unsafe_allow_html=True)
+
 # ---------------- [탭 3] 섹터 밸류에이션 ----------------
 with tab3:
     cv1, cv2 = st.columns([1, 4])
@@ -531,10 +983,16 @@ with tab3:
             st.markdown("#### 섹터 내 경쟁사 펀더멘털 비교")
             pl = list(dict.fromkeys([t_a] + [s.strip() for s in pa.split(",") if s.strip()]))
             res = []
+            failed_peers = []
+            if yf is None:
+                st.warning("yfinance를 불러오지 못해 펀더멘털 비교를 할 수 없습니다.")
             with st.spinner("펀더멘털 로딩 중..."):
-                for p in pl:
+                for p in (pl if yf is not None else []):
                     try:
                         tk = yf.Ticker(get_yf_ticker(p)).info
+                        if not tk or len(tk) < 5:
+                            failed_peers.append(p)
+                            continue
                         res.append({
                             "종목명": p,
                             "PER(TTM)": tk.get("trailingPE", np.nan),
@@ -547,7 +1005,10 @@ with tab3:
                             "대상여부": "대상" if p == t_a else "피어",
                         })
                     except Exception:
-                        pass
+                        failed_peers.append(p)
+            if failed_peers:
+                st.caption("조회 실패로 제외된 종목: " + ", ".join(failed_peers)
+                           + " (해외 서버에서 Yahoo 조회가 간헐적으로 막힐 수 있습니다)")
             if res:
                 vdf = pd.DataFrame(res)
                 st.dataframe(
@@ -557,12 +1018,14 @@ with tab3:
                     width="stretch",
                 )
                 # PER x ROE 산점도 (신규)
-                sdf = vdf.dropna(subset=["Fwd PER", "ROE(%)"])
+                sdf = vdf.dropna(subset=["Fwd PER", "ROE(%)"]).copy()
                 if len(sdf) >= 2:
+                    # 시총이 비어 있으면 버블 크기가 깨지므로 중앙값/1로 채운다
+                    sdf["시총(10억$)"] = sdf["시총(10억$)"].fillna(sdf["시총(10억$)"].median()).fillna(1).clip(lower=0.1)
                     fs = px.scatter(sdf, x="Fwd PER", y="ROE(%)", size="시총(10억$)", color="대상여부",
                                     text="종목명", color_discrete_map={"대상": UP, "피어": NAVY},
                                     labels={"Fwd PER": "Forward PER (배)", "ROE(%)": "ROE (%)"})
-                    fs.update_traces(textposition="top center")
+                    fs.update_traces(textposition="top center", textfont=dict(size=10))
                     st.plotly_chart(style_fig(fs, height=460, title="밸류에이션 맵 — 싸면서(Fwd PER↓) 잘 버는(ROE↑) 종목 찾기"), width="stretch")
                 download_csv(vdf, "📥 밸류에이션 표 CSV", "valuation_peers.csv")
             else:
@@ -588,7 +1051,10 @@ with tab4:
                 cm = rd.corr()
                 st.subheader("상관관계 히트맵")
                 fc = go.Figure(go.Heatmap(z=cm.values, x=cm.columns, y=cm.columns, colorscale="RdBu",
-                                          zmin=-1, zmax=1, text=np.round(cm.values, 2), texttemplate="%{text}"))
+                                          zmin=-1, zmax=1, text=np.round(cm.values, 2), texttemplate="%{text}",
+                                          colorbar=dict(thickness=12, len=0.85)))
+                fc.update_xaxes(tickangle=-30, tickfont=dict(size=10))
+                fc.update_yaxes(tickfont=dict(size=10))
                 st.plotly_chart(style_fig(fc, height=460), width="stretch")
 
                 st.subheader("성과 시뮬레이터")
@@ -633,12 +1099,13 @@ with tab4:
                                                 line=dict(color=UP), fill="tozeroy", fillcolor="rgba(192,57,43,0.12)"), 2, 1)
                         st.plotly_chart(style_fig(fb, height=680, title=f"누적 성과 · {rebalance}"), width="stretch")
                         pstats = perf_stats(cr)
-                        m1, m2, m3, m4, m5 = st.columns(5)
-                        m1.metric("누적 수익률", pct(cr.iloc[-1] / 100 - 1))
-                        m2.metric("CAGR", pct(pstats.get("cagr", np.nan)))
-                        m3.metric("연 변동성", pct(pstats.get("vol", np.nan), 1).replace("+", ""))
-                        m4.metric("샤프 지수", f"{pstats.get('sharpe', np.nan):.2f}")
-                        m5.metric("최대 낙폭 (MDD)", pct(dd.min()))
+                        metric_row([
+                            ("누적 수익률", pct(cr.iloc[-1] / 100 - 1)),
+                            ("CAGR", pct(pstats.get("cagr", np.nan))),
+                            ("연 변동성", pct(pstats.get("vol", np.nan), 1).replace("+", "")),
+                            ("샤프 지수", f"{pstats.get('sharpe', np.nan):.2f}"),
+                            ("최대 낙폭 (MDD)", pct(dd.min())),
+                        ], per_row=3)
                         # 자산별 기여도 (신규)
                         contrib = (rd[sa].mean() * 252 * nw)
                         contrib_df = pd.DataFrame({"자산": sa, "목표비중(%)": nw * 100, "연 기대수익 기여(%)": contrib * 100}).round(2)
@@ -655,16 +1122,28 @@ with tab5:
         end_date = pd.Timestamp.now()
         start_date_5y = end_date - pd.Timedelta(days=5 * 365)
     with cv5_2:
-        if target_t5 and yf is not None:
+        if target_t5 and yf is None:
+            st.warning("yfinance를 불러오지 못해 배당 조회를 할 수 없습니다.")
+        elif target_t5 and yf is not None:
             ticker_yf = get_yf_ticker(target_t5)
             tk = yf.Ticker(ticker_yf)
-            df_price = yf.download(ticker_yf, start=start_date_5y, end=end_date, progress=False, auto_adjust=False)
-            if isinstance(df_price.columns, pd.MultiIndex):
+            try:
+                df_price = yf.download(ticker_yf, start=start_date_5y, end=end_date, progress=False, auto_adjust=False)
+            except Exception:
+                df_price = pd.DataFrame()
+            if df_price is not None and isinstance(df_price.columns, pd.MultiIndex):
                 df_price.columns = df_price.columns.get_level_values(0)
+            if df_price is None or df_price.empty:
+                st.warning(f"'{target_t5}' 주가 데이터를 불러오지 못했습니다. 티커를 확인하거나 잠시 후 다시 시도해 주세요.")
             if df_price is not None and not df_price.empty:
                 if getattr(df_price.index, "tz", None) is not None:
                     df_price.index = df_price.index.tz_localize(None)
-                divs = tk.dividends
+                try:
+                    divs = tk.dividends
+                except Exception:
+                    divs = pd.Series(dtype=float)
+                if divs is None:
+                    divs = pd.Series(dtype=float)
                 if getattr(divs.index, "tz", None) is not None:
                     divs.index = divs.index.tz_localize(None)
                 divs_5y = divs[divs.index >= start_date_5y]
@@ -713,12 +1192,13 @@ with tab5:
                     show.index = show.index.strftime("%Y-%m-%d")
                     st.markdown("#### 최근 5년 배당 내역")
                     st.dataframe(show.round(4), width="stretch")
-                    c1, c2, c3, c4, c5 = st.columns(5)
-                    c1.metric("5년 누적 배당금", f"{divs_5y.sum():,.2f} {unit}")
-                    c2.metric("회당 평균 배당금", f"{divs_5y.mean():,.2f} {unit}")
-                    c3.metric("평균 연간 수익률", f"{avg_annual_yield:.2f}%")
-                    c4.metric("지급 횟수", f"{len(divs_5y)}회")
-                    c5.metric("연 배당 성장률", growth_txt)
+                    metric_row([
+                        ("5년 누적 배당금", f"{divs_5y.sum():,.2f} {unit}"),
+                        ("회당 평균 배당금", f"{divs_5y.mean():,.2f} {unit}"),
+                        ("평균 연간 수익률", f"{avg_annual_yield:.2f}%"),
+                        ("지급 횟수", f"{len(divs_5y)}회"),
+                        ("연 배당 성장률", growth_txt),
+                    ], per_row=3)
                     # 연도별 배당금 (신규)
                     if len(annual_div) >= 1:
                         fa = go.Figure(go.Bar(x=annual_div.index.astype(str), y=annual_div.values,
@@ -745,29 +1225,41 @@ with tab6:
 
     @st.cache_data(ttl=3600, show_spinner=False)
     def fetch_screener_data_100(market_type):
-        target_list = TOP_US_100 if market_type == "미국 대형주 (S&P 100)" else TOP_KR_100_NAMES
-        res = []
-        progress_bar = st.progress(0, text=f"{market_type} 100개사 지표 스캔 중...")
-        for i, name in enumerate(target_list):
-            try:
-                info = yf.Ticker(get_yf_ticker(name)).info
-                res.append({
-                    "종목명": name,
-                    "forwardPE": info.get("forwardPE", np.nan),
-                    "priceToBook": info.get("priceToBook", np.nan),
-                    "priceToSalesTrailing12Months": info.get("priceToSalesTrailing12Months", np.nan),
-                    "enterpriseToEbitda": info.get("enterpriseToEbitda", np.nan),
-                    "returnOnEquity": (info.get("returnOnEquity") or np.nan) * 100 if info.get("returnOnEquity") else np.nan,
-                    "revenueGrowth": (info.get("revenueGrowth") or np.nan) * 100 if info.get("revenueGrowth") else np.nan,
-                    "earningsQuarterlyGrowth": (info.get("earningsQuarterlyGrowth") or np.nan) * 100 if info.get("earningsQuarterlyGrowth") else np.nan,
-                    "dividendYield": (info.get("dividendYield") or 0) * 100,
-                    "marketCap": info.get("marketCap", np.nan),
-                })
-            except Exception:
-                pass
-            progress_bar.progress((i + 1) / len(target_list))
+        # 100종목을 병렬(8워커)로 조회한다. 일부가 실패해도 전체가 멈추지 않도록
+        # 실패 목록을 따로 모아 반환하고, 성공한 종목만으로 랭킹을 만든다.
+        # 반환: (DataFrame, 실패 종목 목록, 조회 시각 문자열)
+        target_list = list(dict.fromkeys(
+            TOP_US_100 if market_type == "미국 대형주 (S&P 100)" else TOP_KR_100_NAMES))
+        fetched_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        if yf is None:
+            return pd.DataFrame(), target_list, fetched_at
+
+        def _fetch_one(name):
+            return screener_row_from_info(name, yf.Ticker(get_yf_ticker(name)).info)
+
+        rows_by_name, failures = {}, []
+        progress_bar = st.progress(0, text=f"{market_type} 지표 스캔 중...")
+        done = 0
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {pool.submit(_fetch_one, name): name for name in target_list}
+            for fut in as_completed(futures):
+                name = futures[fut]
+                try:
+                    row = fut.result()
+                except Exception:
+                    row = None
+                if row is None:
+                    failures.append(name)
+                else:
+                    rows_by_name[name] = row
+                done += 1
+                progress_bar.progress(done / len(target_list),
+                                      text=f"{market_type} 스캔 중... {done}/{len(target_list)} (성공 {len(rows_by_name)} · 실패 {len(failures)})")
         progress_bar.empty()
-        return pd.DataFrame(res)
+        # 원래 목록 순서를 유지해 결과가 매번 같은 순서로 나오게 한다
+        res = [rows_by_name[n] for n in target_list if n in rows_by_name]
+        failures = [n for n in target_list if n in set(failures)]
+        return pd.DataFrame(res), failures, fetched_at
 
     st.markdown("### 대형주 100 멀티팩터 퀀트 스크리너")
     col_q1, col_q2 = st.columns([1, 4])
@@ -775,25 +1267,23 @@ with tab6:
         market_sel = st.radio("분석 시장", ["미국 대형주 (S&P 100)", "한국 대형주 (KOSPI 100)"])
         factors_sel = st.multiselect("순위 합산 지표", list(FACTOR_CONFIG.keys()),
                                      default=["PER (Fwd / 낮을수록)", "EV/EBITDA (낮을수록)", "ROE (%) (높을수록)", "이익 성장률 (%) (높을수록)"])
-        top_n = st.slider("표시 종목 수", 10, 100, 30, step=5)
+        top_n = st.slider("표시 종목 수", 10, 50, 20, step=5)
+        st.caption("100종목을 병렬 조회합니다. 첫 실행은 수십 초~수 분 걸릴 수 있고, 결과는 1시간 캐시됩니다. "
+                   "적자 등으로 PER·PBR 등이 0 이하인 종목은 해당 지표에서 최하위로 처리됩니다.")
         run_btn = st.button("랭킹 분석 실행", type="primary")
     with col_q2:
         if run_btn and factors_sel:
-            df_quant = fetch_screener_data_100(market_sel)
+            _t0 = time.time()
+            df_quant, failures, fetched_at = fetch_screener_data_100(market_sel)
+            st.caption(f"조회 시각 {fetched_at} · 성공 {len(df_quant)}종목 / 실패 {len(failures)}종목 · "
+                       f"{time.time() - _t0:.1f}초 (캐시 적중 시 즉시 표시) · 출처: Yahoo Finance")
+            if failures:
+                with st.expander(f"조회 실패 {len(failures)}종목 (랭킹에서 제외됨)"):
+                    st.write(", ".join(failures))
+                    st.caption("해외 서버에서 Yahoo 조회가 간헐적으로 막히거나 속도가 제한될 수 있습니다. "
+                               "실패가 많으면 잠시 후 다시 실행해 주세요.")
             if not df_quant.empty:
-                df_rank = df_quant.copy()
-                rank_columns = []
-                for f in factors_sel:
-                    fn = FACTOR_CONFIG[f]["field"]; is_asc = FACTOR_CONFIG[f]["ascending"]
-                    col_n = f"{f.split(' ')[0]} 등수"
-                    fill_val = 999 if is_asc else -999
-                    df_rank[col_n] = df_rank[fn].fillna(fill_val).rank(ascending=is_asc, method="min")
-                    rank_columns.append(col_n)
-                df_rank["합산 점수"] = df_rank[rank_columns].sum(axis=1)
-                df_rank["종합 순위"] = df_rank["합산 점수"].rank(ascending=True, method="min").astype(int)
-                # 0-100 정규화 종합점수 (신규): 등수 합산을 직관적 점수로 변환
-                max_score = df_rank["합산 점수"].max(); min_score = df_rank["합산 점수"].min()
-                df_rank["종합점수(100)"] = 100 * (max_score - df_rank["합산 점수"]) / max(max_score - min_score, 1e-9)
+                df_rank, rank_columns = rank_screener(df_quant, factors_sel, FACTOR_CONFIG)
                 rename_map = {"forwardPE": "PER", "priceToBook": "PBR", "priceToSalesTrailing12Months": "POR(PSR)",
                               "enterpriseToEbitda": "EV/EBITDA", "returnOnEquity": "ROE(%)",
                               "revenueGrowth": "매출성장(%)", "earningsQuarterlyGrowth": "이익성장(%)", "dividendYield": "배당(%)"}
@@ -806,73 +1296,100 @@ with tab6:
                 st.success("선택한 팩터들의 등수 합산이 가장 낮은 종목이 상단에 옵니다. 종합점수(100)는 그 순위를 0~100으로 환산한 값입니다.")
                 download_csv(df_rank.sort_values("종합 순위"), "📥 전체 랭킹 CSV", "quant_ranking.csv")
             else:
-                st.warning("스크리너 데이터를 가져오지 못했습니다.")
+                st.warning("스크리너 데이터를 가져오지 못했습니다. Yahoo 조회가 막힌 상태일 수 있으니 잠시 후 다시 실행해 주세요.")
 
 
-# ---------------- [탭 7] 파생 관제 (시뮬레이터) ----------------
+# ---------------- [탭 7] 파생·수급 관제 (실데이터 프록시) ----------------
 with tab7:
-    st.markdown("### 코스피200 선물/옵션 투자자별 누적 포지션 관제")
-    st.warning("이 탭은 현재 시뮬레이션 데이터로 동작합니다. 실제 KRX 통계로 교체하기 전에는 투자 판단에 사용하지 마세요.")
-    st.caption("기준: 한국거래소 파생상품시장 매매확정 통계 (매일 16:00 마감 스냅샷) 형식으로 구성한 모의 데이터")
+    st.markdown("### 코스피200 · 수급 프록시 관제")
+    st.markdown(
+        '<div class="insight"><b>이 탭의 실제 데이터:</b> KOSPI200 지수(^KS200)와 KODEX200(069500)의 '
+        '가격·거래량에서 계산한 수급 프록시(OBV·MFI·CMF·거래량 급증률)입니다. '
+        '외국인/기관/개인 투자자별 선물 포지션은 KRX 유료·제한 데이터라 무료 경로로는 가져올 수 없어, '
+        '아래 접힌 영역의 시뮬레이션으로만 형태를 보여줍니다. 시뮬레이션 숫자는 실제 포지션이 아닙니다.</div>',
+        unsafe_allow_html=True)
     col_p1, col_p2 = st.columns([1, 4])
     with col_p1:
-        st.subheader("수급 제어판")
-        p_start = st.date_input("분석 시작일", value=pd.Timestamp("2026-03-13"))
-        p_end = st.date_input("분석 종료일", value=pd.Timestamp("2026-05-21"))
-        st.markdown("---")
-        show_kospi_index = st.checkbox("KOSPI 200 현물 지수선 (정규화)", value=True)
-        show_cash_flow = st.checkbox("외국인 현물 누적 수급선 (정규화)", value=True)
+        st.subheader("관제 설정")
+        p_days = st.slider("조회 기간(일)", 90, 1825, 730, step=30, key="t7_days")
+        show_sim = st.checkbox("시뮬레이션 영역 표시 (가상 데이터)", value=False, key="t7_sim")
     with col_p2:
-        date_range = pd.date_range(start=p_start, end=p_end, freq="B")
-        if len(date_range) > 1:
-            np.random.seed(42)
-            base_kospi = np.linspace(372.50, 395.20, len(date_range)) + np.random.normal(0, 2, len(date_range))
-            f_deriv = (base_kospi - 370) * 0.18 + np.random.normal(0, 0.2, len(date_range))
-            i_deriv = -f_deriv * 0.65 + np.random.normal(0, 0.1, len(date_range))
-            p_deriv = -(f_deriv + i_deriv)
-            f_cash = (base_kospi - 370) * 800 + np.random.normal(0, 500, len(date_range))
+        p_start_dt = pd.Timestamp.now() - pd.Timedelta(days=p_days)
+        ks200 = fetch_data("^KS200", p_start_dt)
+        kodex = fetch_data("069500.KS", p_start_dt)
+        if (ks200 is None or ks200.empty) and (kodex is None or kodex.empty):
+            st.warning("KOSPI200/KODEX200 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        else:
+            # 실제 지수 + ETF 수급 프록시
+            fig_r = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                                  row_heights=[0.62, 0.38], vertical_spacing=0.07)
+            if ks200 is not None and not ks200.empty:
+                s = ks200["Close"] / ks200["Close"].iloc[0] * 100
+                fig_r.add_trace(go.Scatter(x=s.index, y=s, name="KOSPI200 (시작=100)",
+                                           line=dict(color=NAVY, width=2.2)), 1, 1)
+            flow_summary7, flow_df7 = ({}, pd.DataFrame())
+            if kodex is not None and not kodex.empty:
+                s2 = kodex["Close"] / kodex["Close"].iloc[0] * 100
+                fig_r.add_trace(go.Scatter(x=s2.index, y=s2, name="KODEX200 (시작=100)",
+                                           line=dict(color=GOLD, width=1.8)), 1, 1)
+                flow_summary7, flow_df7 = flow_indicators(kodex)
+                if not flow_df7.empty:
+                    obv = flow_df7["OBV"]
+                    obv_n = obv / obv.abs().max() * 100 if obv.abs().max() else obv
+                    fig_r.add_trace(go.Scatter(x=flow_df7.index, y=obv_n, name="KODEX200 OBV (정규화)",
+                                               line=dict(color=TEAL, width=1.8)), 2, 1)
+                    fig_r.add_trace(go.Scatter(x=flow_df7.index, y=flow_df7["CMF20"] * 100,
+                                               name="CMF20 ×100", line=dict(color=UP, width=1.4)), 2, 1)
+                    fig_r.add_hline(y=0, line_color="#B9BEC7", row=2, col=1)
+            st.plotly_chart(style_fig(fig_r, height=600, title="KOSPI200 실제 지수 · KODEX200 수급 프록시"),
+                            width="stretch")
+            if flow_summary7:
+                def _f7(v, fmt="{:.2f}"):
+                    return "—" if v is None or (isinstance(v, float) and np.isnan(v)) else fmt.format(v)
+                metric_row([
+                    ("KODEX200 OBV 20일 변화", _f7(flow_summary7["OBV_20일변화(평균거래량배)"], "{:+.1f}배")),
+                    ("MFI (14일)", _f7(flow_summary7["MFI14"], "{:.0f}")),
+                    ("CMF (20일)", _f7(flow_summary7["CMF20"], "{:+.3f}")),
+                    ("거래량 급증률 RVOL", _f7(flow_summary7["RVOL"], "{:.2f}배")),
+                    ("VWAP 괴리율", _f7(flow_summary7["VWAP괴리(%)"], "{:+.2f}%")),
+                ], per_row=3)
+                st.caption("해석: OBV·CMF가 오르면 거래량이 상승 쪽에 실리고 있다는 프록시 신호입니다. "
+                           "투자자별 실제 순매수와는 다를 수 있습니다.")
+            # 실제 베이시스 프록시: KODEX200 가격 vs 지수 괴리 (단순 참고용)
+            if ks200 is not None and not ks200.empty and kodex is not None and not kodex.empty:
+                joined = pd.concat([ks200["Close"].rename("지수"), kodex["Close"].rename("ETF")],
+                                   axis=1).dropna()
+                if len(joined) > 30:
+                    ratio = joined["ETF"] / joined["지수"]
+                    z = zscore_percentile(ratio)
+                    if z:
+                        st.markdown(
+                            f'<div class="insight">KODEX200/지수 가격 비율의 최근 1년 백분위는 '
+                            f'<b>{z["percentile"]:.0f}%</b> (z-score {z["z"]:+.2f})입니다. '
+                            'ETF가 지수 대비 평소보다 비싸게/싸게 거래되는지를 보는 참고 지표이며, '
+                            '선물 베이시스와는 다릅니다.</div>', unsafe_allow_html=True)
 
-            m_c1, m_c2, m_c3, m_c4 = st.columns(4)
-            m_c1.metric("시장 BASIS", "+2.70 pt", delta="콘탱고 고평가")
-            m_c2.metric("이론 BASIS", "+2.15 pt", delta="괴리도 +0.55 pt")
-            m_c3.metric("외국인 선물 추정 평단가", "391.20 pt")
-            m_c4.metric("외국인 옵션 누적 델타액", "+4,250 억원", delta="롱 우위")
-            # 포지션 신호 게이지 (신규)
-            sig = float(np.clip(f_deriv[-1] / max(np.abs(f_deriv).max(), 1e-9), -1, 1))
-            gauge = go.Figure(go.Indicator(
-                mode="gauge+number", value=round(sig * 100, 1),
-                title={"text": "외국인 파생 포지션 신호 (-100 숏 ~ +100 롱)"},
-                gauge={"axis": {"range": [-100, 100]}, "bar": {"color": NAVY},
-                       "steps": [{"range": [-100, 0], "color": "#DCE6F2"}, {"range": [0, 100], "color": "#F2DCDC"}]}))
-            st.plotly_chart(style_fig(gauge, height=260), width="stretch")
-
-            summary_data = {
-                "투자자 주체": ["외국인 (Foreign)", "기관 (Institution)", "개인 (Retail)"],
-                "당일 순매수 (계약)": ["+2,500", "-1,200", "-1,300"],
-                "기간 누적 포지션 (계약)": [f"+{int(f_deriv[-1]*10000):,}", f"{int(i_deriv[-1]*10000):,}", f"{int(p_deriv[-1]*10000):,}"],
-                "추정 평단가 (pt)": ["391.20", "393.15", "389.50"],
-                "총 누적 노출액 (원)": [f"+{f_deriv[-1]:.2f} 조 원", f"{i_deriv[-1]:.2f} 조 원", f"{p_deriv[-1]:.2f} 조 원"],
-                "포지션 성격": ["수익권 롱 (상방 주도)", "손실권 숏 (하방 헤지)", "손실권 숏 (하방 베팅)"],
-            }
-            st.dataframe(pd.DataFrame(summary_data).set_index("투자자 주체"), width="stretch")
-
-            fig_p = go.Figure()
-            fig_p.add_trace(go.Scatter(x=date_range, y=f_deriv, mode="lines", name="[파생] 외국인 누적 노출액 (조원)", line=dict(color=TEAL, width=2.4)))
-            fig_p.add_trace(go.Scatter(x=date_range, y=i_deriv, mode="lines", name="[파생] 기관 누적 노출액 (조원)", line=dict(color=NAVY2, dash="dash")))
-            fig_p.add_trace(go.Scatter(x=date_range, y=p_deriv, mode="lines", name="[파생] 개인 누적 노출액 (조원)", line=dict(color=UP, dash="dot")))
-            p_min, p_max = f_deriv.min(), f_deriv.max()
-            span = max(p_max - p_min, 1e-9)
-            if show_kospi_index:
-                scaled = p_min + (base_kospi - base_kospi.min()) * span / max(base_kospi.max() - base_kospi.min(), 1e-9)
-                fig_p.add_trace(go.Scatter(x=date_range, y=scaled, mode="lines", name="[현물] KOSPI 200 (스케일 프리)",
-                                           line=dict(color="rgba(91,100,114,0.55)", width=1.5),
-                                           hovertemplate="코스피 200: %{customdata:.2f} pt<extra></extra>", customdata=base_kospi))
-            if show_cash_flow:
-                scaled = p_min + (f_cash - f_cash.min()) * span / max(f_cash.max() - f_cash.min(), 1e-9)
-                fig_p.add_trace(go.Scatter(x=date_range, y=scaled, mode="lines", name="[현물] 외인 누적 수급 (스케일 프리)",
-                                           line=dict(color="rgba(199,120,40,0.6)", width=1.5),
-                                           hovertemplate="외인 현물 누적수급: %{customdata:,.0f} 억 원<extra></extra>", customdata=f_cash))
-            st.plotly_chart(style_fig(fig_p, height=560, title="투자자별 누적 노출액 추이"), width="stretch")
+    if show_sim:
+        with st.expander("시뮬레이션 — 가상 데이터 (실제 투자자별 포지션 아님)", expanded=True):
+            st.warning("아래 숫자는 형태를 보여주기 위한 가상 시뮬레이션입니다. 실제 KRX 투자자별 포지션이 아니므로 투자 판단에 사용하지 마세요.")
+            sim_start = st.date_input("시뮬레이션 시작일", value=pd.Timestamp.now() - pd.Timedelta(days=90), key="t7_sim_start")
+            sim_end = st.date_input("시뮬레이션 종료일", value=pd.Timestamp.now(), key="t7_sim_end")
+            date_range = pd.date_range(start=sim_start, end=sim_end, freq="B")
+            if len(date_range) > 1:
+                np.random.seed(42)
+                base_kospi = np.linspace(372.50, 395.20, len(date_range)) + np.random.normal(0, 2, len(date_range))
+                f_deriv = (base_kospi - 370) * 0.18 + np.random.normal(0, 0.2, len(date_range))
+                i_deriv = -f_deriv * 0.65 + np.random.normal(0, 0.1, len(date_range))
+                p_deriv = -(f_deriv + i_deriv)
+                fig_p = go.Figure()
+                fig_p.add_trace(go.Scatter(x=date_range, y=f_deriv, mode="lines",
+                                           name="[가상] 외국인 누적 노출액 (조원)", line=dict(color=TEAL, width=2.2)))
+                fig_p.add_trace(go.Scatter(x=date_range, y=i_deriv, mode="lines",
+                                           name="[가상] 기관 누적 노출액 (조원)", line=dict(color=NAVY2, dash="dash")))
+                fig_p.add_trace(go.Scatter(x=date_range, y=p_deriv, mode="lines",
+                                           name="[가상] 개인 누적 노출액 (조원)", line=dict(color=UP, dash="dot")))
+                st.plotly_chart(style_fig(fig_p, height=460, title="투자자별 누적 노출액 (시뮬레이션)"),
+                                width="stretch")
 
 # ---------------- [탭 8] ETF 왝더독 ----------------
 with tab8:
@@ -916,17 +1433,71 @@ with tab8:
     if default_date.weekday() >= 5:
         default_date -= datetime.timedelta(days=default_date.weekday() - 4)
     e_date = st.date_input("수급 추적 기준일자", value=default_date)
-    date_str = e_date.strftime("%Y%m%d")
-    with st.spinner("KRX ETF 구성내역 조회 중..."):
-        df_pdf_master, df_top30_master = fetch_real_krx_etf_data(date_str)
+    # 기준일에 정산 데이터가 없으면 최근 영업일로 최대 7일 자동 후퇴 탐색
+    df_pdf_master, df_top30_master = pd.DataFrame(), pd.DataFrame()
+    used_date = None
+    with st.spinner("KRX ETF 구성내역 조회 중... (없으면 최근 영업일로 자동 탐색)"):
+        for back in range(0, 8):
+            cand = e_date - datetime.timedelta(days=back)
+            if cand.weekday() >= 5:
+                continue
+            df_try, top_try = fetch_real_krx_etf_data(cand.strftime("%Y%m%d"))
+            if not df_try.empty:
+                df_pdf_master, df_top30_master, used_date = df_try, top_try, cand
+                break
+    if used_date is not None and used_date != e_date:
+        st.info(f"{e_date} 데이터가 없어 가장 최근 영업일인 {used_date} 기준으로 표시합니다.")
 
     if df_pdf_master.empty:
-        st.warning("선택한 일자의 정산이 진행 중이거나 통신 제한이 발생했습니다. 다른 영업일을 선택해 주세요.")
+        st.warning("KRX 구성내역을 가져오지 못했습니다. 해외 서버(Streamlit Cloud)에서 KRX 접속이 "
+                   "차단되거나 정산이 지연될 때 자주 발생합니다. 아래는 Yahoo 기반 국내 ETF 프록시 화면입니다.")
+        # --- 폴백: yfinance 기반 국내 ETF 수급 프록시 ---
+        st.markdown("#### 국내 ETF 수급 프록시 (폴백)")
+        st.markdown('<p class="section-note">KRX 구성내역 대신 주요 국내 ETF의 가격·거래량으로 본 프록시입니다. '
+                    '실제 패시브 편입 비중과는 다릅니다.</p>', unsafe_allow_html=True)
+        fallback_etfs = [
+            ("069500.KS", "KODEX 200"), ("102110.KS", "TIGER 200"),
+            ("229200.KS", "KODEX 코스닥150"), ("091160.KS", "KODEX 반도체"),
+            ("305720.KS", "KODEX 2차전지산업"), ("132030.KS", "KODEX 골드선물(H)"),
+            ("261240.KS", "KODEX 미국달러선물"),
+        ]
+        fb_rows, fb_prices = [], {}
+        with st.spinner("국내 ETF 프록시 조회 중..."):
+            for ticker, name in fallback_etfs:
+                d = fetch_data(ticker, pd.Timestamp.now() - pd.Timedelta(days=365))
+                if d is None or d.empty:
+                    continue
+                fb_prices[name] = d["Close"]
+                summary, _ = flow_indicators(d)
+                ret_1m = float(d["Close"].iloc[-1] / d["Close"].iloc[-22] - 1) * 100 if len(d) > 22 else np.nan
+                fb_rows.append({
+                    "ETF": name, "티커": ticker,
+                    "최근가": round(float(d["Close"].iloc[-1]), 0),
+                    "1개월 수익률(%)": round(ret_1m, 2) if not np.isnan(ret_1m) else np.nan,
+                    "거래량 급증률(RVOL)": round(summary.get("RVOL", np.nan), 2),
+                    "MFI14": round(summary.get("MFI14", np.nan), 0),
+                    "CMF20": round(summary.get("CMF20", np.nan), 3),
+                    "VWAP 괴리(%)": round(summary.get("VWAP괴리(%)", np.nan), 2),
+                })
+        if fb_rows:
+            st.dataframe(pd.DataFrame(fb_rows), width="stretch", hide_index=True)
+            fb_df = pd.DataFrame(fb_prices).ffill().dropna(how="all")
+            if not fb_df.empty:
+                norm_fb = fb_df / fb_df.iloc[0] * 100
+                f_fb = go.Figure()
+                for i, col in enumerate(norm_fb.columns):
+                    f_fb.add_trace(go.Scatter(x=norm_fb.index, y=norm_fb[col], name=col,
+                                              line=dict(color=PALETTE[i % len(PALETTE)], width=1.8)))
+                st.plotly_chart(style_fig(f_fb, height=440, title="국내 ETF 정규화 가격 (시작=100, 최근 1년)"),
+                                width="stretch")
+        else:
+            st.error("폴백 ETF 데이터도 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
     else:
-        s1, s2, s3 = st.columns(3)
-        s1.metric("분석 ETF 수", f"{df_pdf_master['ETF명'].nunique()}개")
-        s2.metric("추적 종목 수", f"{df_pdf_master['종목명'].nunique()}개")
-        s3.metric("상위 30 ETF 총 실질유입 추정", f"{df_pdf_master['실질유입액(억원)'].sum():,.0f} 억원")
+        metric_row([
+            ("분석 ETF 수", f"{df_pdf_master['ETF명'].nunique()}개"),
+            ("추적 종목 수", f"{df_pdf_master['종목명'].nunique()}개"),
+            ("상위 30 ETF 총 실질유입 추정", f"{df_pdf_master['실질유입액(억원)'].sum():,.0f} 억원"),
+        ], per_row=3)
 
         st.markdown("#### 당일 상위 30개 대형 ETF가 가장 많이 담은 종목 Top 30")
         df_ranked = (df_pdf_master.groupby("종목명")
@@ -962,11 +1533,12 @@ with tab8:
                 selected_etf = st.selectbox("구성내역을 볼 ETF", df_held["ETF명"].tolist())
                 df_pie_raw = df_pdf_master[df_pdf_master["ETF명"] == selected_etf].sort_values(by="편입비중(%)", ascending=False)
                 with st.expander(f"[{selected_etf}] 구성 품목 비중", expanded=True):
-                    fig_pie = px.pie(df_pie_raw.head(15), values="편입비중(%)", names="종목명", hole=0.35,
+                    fig_pie = px.pie(df_pie_raw.head(12), values="편입비중(%)", names="종목명", hole=0.35,
                                      color_discrete_sequence=PALETTE + px.colors.qualitative.Pastel)
-                    fig_pie.update_traces(textposition="inside", textinfo="percent+label")
-                    fig_pie.update_layout(showlegend=False, margin=dict(t=10, b=10, l=10, r=10))
+                    fig_pie.update_traces(textposition="inside", textinfo="percent",
+                                          textfont=dict(size=10))
+                    fig_pie.update_layout(showlegend=True, margin=dict(t=30, b=70, l=10, r=10))
                     st.plotly_chart(style_fig(fig_pie, height=400), width="stretch")
 
 st.markdown("---")
-st.caption("본 대시보드는 투자 자문이 아닙니다. 데이터 지연·오류가 있을 수 있으며, 탭 7은 시뮬레이션 데이터입니다. 최종 투자 판단과 책임은 투자자 본인에게 있습니다.")
+st.caption("본 대시보드는 투자 자문이 아닙니다. 데이터 지연·오류가 있을 수 있으며, 탭 7의 투자자별 포지션 영역은 시뮬레이션이며, 수급 지표는 가격·거래량 기반 프록시입니다. 최종 투자 판단과 책임은 투자자 본인에게 있습니다.")
