@@ -411,39 +411,32 @@ def regime_history_series(factors: dict, window: int = 252,
     """팩터별 일별 z-score를 가중합산한 레짐 점수 시계열 (0~100).
 
     factors: compute_regime_score와 같은 입력 {라벨: (series, sign, weight)}.
-    각 날짜마다 최근 window일 구간의 평균·표준편차로 z를 구한다.
-    그날 데이터가 없는 팩터는 제외하고 남은 가중치로 정규화한다.
-    마지막 날짜의 값은 compute_regime_score 결과와 일치한다
-    (window가 다 찼을 때 같은 252일 구간을 쓰기 때문).
+    각 팩터는 자기 관측치만으로 최근 window일 구간의 평균·표준편차로 z를
+    구한다(휴장일 등 결측일은 제외). 그날 관측치가 없는 팩터는 마지막
+    관측치를 유지한다 — 게이지가 마지막 유효값을 쓰는 규칙과 같다.
+    그래서 마지막 날짜의 값은 compute_regime_score 결과와 일치한다.
+    아직 관측이 시작되지 않은 팩터는 그 날짜의 가중치에서 제외한다.
     """
     if not factors:
         return pd.Series(dtype=float)
-    aligned = {}
-    signs, weights = {}, {}
+    contribs, weights = {}, {}
     for label, (series, sign, weight) in factors.items():
         s = pd.Series(series).dropna()
         if len(s) < min_periods:
             continue
-        aligned[label] = s
-        signs[label] = sign
-        weights[label] = weight
-    if not aligned:
-        return pd.Series(dtype=float)
-    df = pd.DataFrame(aligned).sort_index()
-    scores, wsum = [], []
-    for label in aligned:
-        col = df[label]
-        mu = col.rolling(window, min_periods=min_periods).mean()
-        sd = col.rolling(window, min_periods=min_periods).std()
-        z = (col - mu) / sd
+        mu = s.rolling(window, min_periods=min_periods).mean()
+        sd = s.rolling(window, min_periods=min_periods).std()
+        z = (s - mu) / sd
         # 표준편차가 0인 평탄 구간은 z=0 (zscore_percentile과 동일 규칙).
         # 창이 덜 찬 구간(sd NaN)은 NaN 그대로 두어 히스토리에서 제외한다.
         z = z.mask(sd == 0, 0.0)
-        contrib = np.clip(signs[label] * z, -2.5, 2.5) / 2.5  # -1..1
-        scores.append(contrib * weights[label])
-        wsum.append(pd.Series(np.where(col.notna(), weights[label], np.nan), index=df.index))
-    total = pd.concat(scores, axis=1).sum(axis=1, min_count=1)
-    w = pd.concat(wsum, axis=1).sum(axis=1, min_count=1)
+        contribs[label] = (np.clip(sign * z, -2.5, 2.5) / 2.5) * weight
+        weights[label] = weight
+    if not contribs:
+        return pd.Series(dtype=float)
+    df = pd.DataFrame(contribs).sort_index().ffill()
+    w = df.notna().mul(pd.Series(weights)).sum(axis=1)
+    total = df.sum(axis=1, min_count=1)
     out = 50 + 50 * (total / w)
     return out.dropna().rename("레짐 점수")
 
@@ -665,17 +658,26 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
     }
 
 def valuation_row_from_statements(name: str, market_cap, net_income, equity,
-                                  operating_income, revenue, is_target: bool = False):
+                                  operating_income, revenue, is_target: bool = False,
+                                  fx_krw_per_usd: float = np.nan):
     """재무제표 수치 -> 밸류에이션 1행 (info 조회가 비었을 때의 실데이터 폴백).
 
     PER=시총/순이익, PBR=시총/자기자본, ROE=순이익/자기자본,
     영업이익률=영업이익/매출. 분모가 0·결측이면 해당 지표만 NaN.
     전부 계산 불가하면 None.
+    시총은 달러 단위로 들어온다고 가정한다. 재무제표 수치가 원화인 경우
+    fx_krw_per_usd(원/달러)로 나눠 달러로 통일해야 한다 — 나누지 않으면
+    시총(달러)/순이익(원화)처럼 단위가 섞여 PER·PBR이 환율(약 1,470배)만큼
+    작아진다. 호출 측은 종목 통화가 KRW일 때만 fx를 넘긴다.
     """
     def _f(v):
         return float(v) if isinstance(v, (int, float)) and not np.isnan(v) else np.nan
     mc, ni, eq = _f(market_cap), _f(net_income), _f(equity)
     oi, rev = _f(operating_income), _f(revenue)
+    if isinstance(fx_krw_per_usd, float) and not np.isnan(fx_krw_per_usd) \
+            and fx_krw_per_usd > 0:
+        ni, eq, oi, rev = ni / fx_krw_per_usd, eq / fx_krw_per_usd, \
+            oi / fx_krw_per_usd, rev / fx_krw_per_usd
     def _ratio(a, b):
         return a / b if not (np.isnan(a) or np.isnan(b) or b == 0) else np.nan
     row = {
@@ -755,14 +757,17 @@ def _fetch_one_fundamental(name: str, is_target: bool):
     if core_missing:
         try:
             mcap = np.nan
+            mcap_from_row = False  # True면 이미 달러 환산된 값이라 fx를 또 나누면 안 됨
             try:
                 mcap = float(tk.fast_info["market_cap"])
             except Exception:
                 pass
             if np.isnan(mcap) and row is not None and not np.isnan(row["시총(10억$)"]):
                 mcap = row["시총(10억$)"] * 1e9
+                mcap_from_row = True
             fx = _usd_krw_rate()
-            if info.get("currency") == "KRW" and not np.isnan(fx) and fx > 0:
+            is_krw = info.get("currency") == "KRW"
+            if is_krw and not np.isnan(fx) and fx > 0 and not mcap_from_row:
                 mcap = mcap / fx  # fast_info 시총도 원화 단위일 수 있다
             inc, bal = tk.income_stmt, tk.balance_sheet
             stmt = valuation_row_from_statements(
@@ -772,7 +777,8 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                                        "Common Stock Equity"]),
                 _statement_value(inc, ["Operating Income", "Total Operating Income As Reported"]),
                 _statement_value(inc, ["Total Revenue", "Operating Revenue"]),
-                is_target)
+                is_target,
+                fx_krw_per_usd=fx if is_krw else np.nan)
             if stmt is not None:
                 if row is None:
                     return stmt
