@@ -1,5 +1,5 @@
 streamlit>=1.37
-FinanceDataReader>=0.9.90
+finance-datareader>=0.9.90
 yfinance>=0.2.40
 plotly>=5.20
 pandas>=2.0
