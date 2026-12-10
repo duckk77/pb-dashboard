@@ -557,12 +557,16 @@ def rank_screener(df: pd.DataFrame, factor_labels, factor_config: dict) -> tuple
     df_rank["종합점수(100)"] = 100 * (max_score - df_rank["합산 점수"]) / max(max_score - min_score, 1e-9)
     return df_rank, rank_columns
 
-def valuation_row_from_info(name: str, info: dict, is_target: bool = False):
+def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
+                            fx_krw_per_usd: float = np.nan):
     """yfinance info dict -> 밸류에이션 표 1행. 정보가 부실하면 None.
 
     비율 지표는 소수(0.15)를 퍼센트(15)로 바꾼다. 값이 정확히 0인 경우도
     유효한 값으로 유지한다(예전 코드는 0인 ROE·이익률을 결측 처리했다).
     배당수익률 결측은 0이 아니라 NaN으로 둔다(무배당과 조회 실패 구분).
+    국내 종목은 Yahoo 시총이 원화 단위이므로 fx_krw_per_usd(원/달러)로
+    나눠 달러로 환산한다. PBR 50배 초과·PER 500배 초과는 Yahoo 오값일
+    가능성이 커 결측으로 둔다(실제 PBR이 50배를 넘는 경우는 드물다).
     """
     if not info or len(info) < 5:
         return None
@@ -573,11 +577,16 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False):
         v = _num(key)
         return v * 100 if not np.isnan(v) else np.nan
     mcap = _num("marketCap")
+    if info.get("currency") == "KRW" and isinstance(fx_krw_per_usd, float) \
+            and not np.isnan(fx_krw_per_usd) and fx_krw_per_usd > 0:
+        mcap = mcap / fx_krw_per_usd
+    def _sane(v, cap):
+        return v if (np.isnan(v) or v <= cap) else np.nan
     return {
         "종목명": name,
-        "PER(TTM)": _num("trailingPE"),
-        "Fwd PER": _num("forwardPE"),
-        "PBR": _num("priceToBook"),
+        "PER(TTM)": _sane(_num("trailingPE"), 500),
+        "Fwd PER": _sane(_num("forwardPE"), 500),
+        "PBR": _sane(_num("priceToBook"), 50),
         "PSR": _num("priceToSalesTrailing12Months"),
         "ROE(%)": _pct_field("returnOnEquity"),
         "영업이익률(%)": _pct_field("operatingMargins"),
@@ -656,15 +665,25 @@ def _statement_value(df, labels):
         pass
     return np.nan
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _usd_krw_rate():
+    """원/달러 환율(KRW=X). 실패 시 NaN."""
+    try:
+        return float(yf.Ticker("KRW=X").fast_info["last_price"])
+    except Exception:
+        return np.nan
+
 def _fetch_one_fundamental(name: str, is_target: bool):
-    """종목 1개 펀더멘털. info 우선, 핵심 지표가 비면 재무제표로 보완."""
+    """종목 1개 펀더멘털. info 우선, 핵심 지표가 하나라도 비면 재무제표로 보완."""
     tk = yf.Ticker(get_yf_ticker(name))
     row = None
+    info = {}
     try:
-        row = valuation_row_from_info(name, tk.info, is_target)
+        info = tk.info or {}
+        row = valuation_row_from_info(name, info, is_target, _usd_krw_rate())
     except Exception:
         row = None
-    core_missing = row is None or all(
+    core_missing = row is None or any(
         np.isnan(row[k]) for k in ["PER(TTM)", "PBR", "ROE(%)"])
     if core_missing:
         try:
@@ -675,6 +694,9 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                 pass
             if np.isnan(mcap) and row is not None and not np.isnan(row["시총(10억$)"]):
                 mcap = row["시총(10억$)"] * 1e9
+            fx = _usd_krw_rate()
+            if info.get("currency") == "KRW" and not np.isnan(fx) and fx > 0:
+                mcap = mcap / fx  # fast_info 시총도 원화 단위일 수 있다
             inc, bal = tk.income_stmt, tk.balance_sheet
             stmt = valuation_row_from_statements(
                 name, mcap,
