@@ -778,6 +778,283 @@ def daily_top_picks(picks_df: pd.DataFrame, market: str, n: int = 5) -> pd.DataF
         "데일리 점수", ascending=False).head(n).reset_index(drop=True)
     return out
 
+# ============================================================
+# 2-3. 데일리 추천 버킷 + 백테스트 — 순수 계산 함수
+# ============================================================
+# 버킷 3개: 기술적 분석 / 시황 종합(레짐+수급) / 매크로·경제 시계열.
+# 밸류·배당 버킷은 info(현재 Fwd PER/ROE)가 과거 시점 값이 없어 백테스트를
+# 정직하게 만들 수 없어 제외했다. 종합 Top 10 표는 별도로 유지한다.
+
+def rsi_value(close: pd.Series, period: int = 14) -> float:
+    """Wilder RSI 마지막 값 (0~100). 데이터가 부족하면 NaN."""
+    s = pd.Series(close).dropna().astype(float)
+    if len(s) < period + 2:
+        return np.nan
+    delta = s.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + rs)
+    v = float(rsi.iloc[-1])
+    return 100.0 if np.isnan(v) and (loss.iloc[-1] == 0 and gain.iloc[-1] > 0) else v
+
+def bucket_technical_score(close: pd.Series) -> tuple:
+    """기술적 버킷 점수 0~100 + 근거/주의. 모멘텀·이평·RSI만 쓴다.
+    - 1개월 수익률 40점, 3개월 수익률 25점, 이평 위 15점, RSI 적정 구간 20점.
+    RSI 40~70이면 적정, 70 초과는 과열(감점·주의), 30 미만은 과매도(주의)."""
+    s = pd.Series(close).dropna().astype(float) if close is not None else pd.Series(dtype=float)
+    if len(s) < 65:
+        return 0.0, [], ["데이터 부족(65일 미만)"]
+    reasons, cautions = [], []
+    score = 0.0
+    def _ret(days):
+        return float(s.iloc[-1] / s.iloc[-days - 1] - 1) if len(s) > days else np.nan
+    r1, r3 = _ret(21), _ret(63)
+    if not np.isnan(r1):
+        score += float(np.clip((r1 + 0.10) / 0.25, 0, 1)) * 40
+        if r1 >= 0.05:
+            reasons.append(f"1개월 +{r1*100:.1f}% 상승 모멘텀")
+        elif r1 <= -0.05:
+            cautions.append(f"1개월 {r1*100:.1f}% 하락 중")
+    if not np.isnan(r3):
+        score += float(np.clip((r3 + 0.20) / 0.50, 0, 1)) * 25
+        if r3 >= 0.10:
+            reasons.append(f"3개월 +{r3*100:.1f}% 추세 유지")
+    last = float(s.iloc[-1])
+    if last > float(s.tail(20).mean()):
+        score += 8; reasons.append("20일 이평 위")
+    if last > float(s.tail(60).mean()):
+        score += 7; reasons.append("60일 이평 위")
+    rsi = rsi_value(s)
+    if not np.isnan(rsi):
+        if 40 <= rsi <= 70:
+            score += 20; reasons.append(f"RSI {rsi:.0f} 적정 구간")
+        elif rsi > 70:
+            score += 5; cautions.append(f"RSI {rsi:.0f} 과매수 구간")
+        elif rsi < 30:
+            score += 5; cautions.append(f"RSI {rsi:.0f} 과매도 구간")
+        else:
+            score += 12
+    return float(np.clip(score, 0, 100)), reasons, cautions
+
+def bucket_flow_score(metrics: dict, regime_score) -> tuple:
+    """시황 종합 버킷 점수 0~100 + 근거/주의. 수급 70점 + 레짐 적합 30점.
+    metrics는 daily_pick_metrics 결과 dict. 수급이 약하면 점수가 낮고,
+    현재 레짐(Risk-On/Off)에 맞는 종목(방어 국면=저변동성·배당,
+    공격 국면=모멘텀)에 가점을 준다."""
+    if not metrics:
+        return 0.0, [], ["데이터 부족"]
+    reasons, cautions = [], []
+    score = 0.0
+    cmf = metrics.get("CMF20", np.nan)
+    if not np.isnan(cmf):
+        if cmf > 0.1:
+            score += 25; reasons.append(f"자금 유입 우세(CMF +{cmf:.2f})")
+        elif cmf > 0:
+            score += 17; reasons.append("자금 소폭 유입(CMF 양수)")
+        elif cmf < -0.1:
+            cautions.append(f"자금 유출 우세(CMF {cmf:.2f})")
+    mfi = metrics.get("MFI14", np.nan)
+    if not np.isnan(mfi):
+        if 40 <= mfi <= 70:
+            score += 20; reasons.append(f"수급 과열 아님(MFI {mfi:.0f})")
+        elif mfi > 80:
+            cautions.append(f"단기 과열 주의(MFI {mfi:.0f})")
+        elif mfi < 20:
+            score += 8; cautions.append(f"단기 과매도 구간(MFI {mfi:.0f})")
+        else:
+            score += 12
+    rvol = metrics.get("RVOL", np.nan)
+    if not np.isnan(rvol) and rvol > 1.5:
+        score += 15; reasons.append(f"거래량 급증({rvol:.1f}배)")
+    elif not np.isnan(rvol) and rvol > 1.0:
+        score += 10
+    if metrics.get("OBV 상승"):
+        score += 10; reasons.append("OBV 상승(거래량 동반 매수)")
+    vol = metrics.get("60일 변동성(%)", np.nan)
+    if regime_score is None:
+        score += 15
+    elif regime_score < 45:  # Risk-Off: 저변동성·배당 우대
+        if not np.isnan(vol) and vol < 30:
+            score += 22; reasons.append(f"방어 국면에 맞는 낮은 변동성({vol:.0f}%)")
+        elif not np.isnan(vol) and vol > 60:
+            cautions.append(f"방어 국면인데 변동성 높음({vol:.0f}%)")
+        else:
+            score += 15
+        div = metrics.get("배당수익률(%)", np.nan)
+        if not np.isnan(div) and div >= 1.0:
+            score += 8; reasons.append(f"배당 {div:.1f}%")
+    elif regime_score >= 55:  # Risk-On: 모멘텀 우대
+        r3 = metrics.get("3개월 수익률(%)", np.nan)
+        if not np.isnan(r3) and r3 >= 10:
+            score += 25; reasons.append("공격 국면에 맞는 강한 모멘텀")
+        elif not np.isnan(r3) and r3 >= 0:
+            score += 18
+        else:
+            score += 8
+        if not np.isnan(vol) and vol > 60:
+            score += 5; cautions.append(f"변동성 높음({vol:.0f}%) — 급락 주의")
+        else:
+            score += 5
+    else:
+        score += 15
+        if not np.isnan(vol) and vol < 30:
+            score += 8
+    return float(np.clip(score, 0, 100)), reasons, cautions
+
+def bucket_macro_score(close: pd.Series, macro_series: dict,
+                       transforms: dict = None) -> tuple:
+    """매크로 버킷 점수 0~100 + 근거/주의 + 정렬된 매크로 기여 목록.
+    macro_sensitivity로 종목의 매크로 베타를 구하고, 최근 20일 매크로
+    방향과 베타 부호가 맞으면(기대 수익률 양수) 가점한다.
+    기대 수익률 = Σ 베타 × 최근 20일 매크로 변화, 점수 = 50 + 5 × 기대(%p)로
+    [-10%p, +10%p] 구간을 0~100점으로 바꾼다. R² < 0.05인 매크로는 제외한다."""
+    s = pd.Series(close).dropna().astype(float) if close is not None else pd.Series(dtype=float)
+    if len(s) < 65 or not macro_series:
+        return 0.0, [], ["데이터 부족"], []
+    sens = macro_sensitivity(s, macro_series, transforms or {})
+    if sens.empty:
+        return 0.0, [], ["매크로 민감도를 계산하지 못했습니다"], []
+    contribs, reasons, cautions = [], [], []
+    for _, row in sens.iterrows():
+        if float(row["R²"]) < 0.05:
+            continue
+        label = row["매크로"]
+        series = pd.Series(macro_series[label]).dropna().astype(float)
+        if len(series) < 21:
+            continue
+        if (transforms or {}).get(label) == "diff":
+            change = float(series.iloc[-1] - series.iloc[-21])
+        else:
+            prev = float(series.iloc[-21])
+            change = float(series.iloc[-1] / prev - 1) if prev != 0 else 0.0
+        expected = float(row["베타"]) * change * 100  # %p 단위 기대 수익률
+        contribs.append((label, float(row["베타"]), float(row["R²"]), change, expected))
+    if not contribs:
+        return 0.0, [], ["매크로와 연관성이 약합니다(R² < 0.05)"], []
+    total_expected = float(np.clip(sum(c[4] for c in contribs), -10, 10))
+    score = float(np.clip(50 + 5 * total_expected, 0, 100))
+    top = sorted(contribs, key=lambda c: abs(c[4]), reverse=True)[:2]
+    for label, beta, r2, change, expected in top:
+        unit = "p" if (transforms or {}).get(label) == "diff" else "%"
+        direction = "상승" if change > 0 else "하락"
+        if expected > 0.5:
+            reasons.append(f"{label} {direction}({change:+.2f}{unit}) × 베타 {beta:.2f} → +{expected:.1f}%p 기대")
+        elif expected < -0.5:
+            cautions.append(f"{label} {direction}({change:+.2f}{unit}) × 베타 {beta:.2f} → {expected:.1f}%p 부담")
+    if total_expected > 3:
+        reasons.append(f"매크로 방향과 종목이 잘 맞음(기대 +{total_expected:.1f}%p)")
+    elif total_expected < -3:
+        cautions.append(f"매크로 방향이 종목에 불리함(기대 {total_expected:.1f}%p)")
+    return score, reasons, cautions, contribs
+
+def _bucket_score_window(bucket: str, window: pd.DataFrame,
+                         macro_window: dict, regime_score) -> tuple:
+    """백테스트용: 한 종목의 OHLCV 윈도우(최소 65일)에서 버킷 점수.
+    window에 Volume이 없으면 수급 버킷은 종가만으로 0점에 가깝게 나온다."""
+    if window is None or window.empty or len(window) < 65 or "Close" not in window.columns:
+        return 0.0, [], ["데이터 부족"]
+    close = window["Close"]
+    if bucket == "기술적":
+        return bucket_technical_score(close)
+    if bucket == "시황":
+        try:
+            summ, _ = flow_indicators(window)
+        except Exception:
+            summ = {}
+        m = daily_pick_metrics(close, summ, None)
+        if m is None:
+            return 0.0, [], ["데이터 부족"]
+        return bucket_flow_score(m, regime_score)
+    if bucket == "매크로":
+        # macro_window 키는 MACRO_DICT 키(예: "미국 10년물 국채금리")다.
+        # transforms 키도 같은 이름이어야 금리는 변화폭(diff)으로 본다.
+        score, reasons, cautions, _ = bucket_macro_score(
+            close, macro_window, {"미국 10년물 국채금리": "diff",
+                                "미국 10Y-2Y 장단기 금리차": "diff"})
+        return score, reasons, cautions
+    return 0.0, [], ["알 수 없는 버킷"]
+
+def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
+                    regime_scores: pd.Series | None = None,
+                    benchmark: pd.Series | None = None,
+                    n: int = 5, years: int = 3) -> dict | None:
+    """버킷 규칙 백테스트 (시뮬레이션). 월말 리밸런싱, 동일 비중, 상위 n종목.
+
+    - 각 월말, 그날까지의 데이터만으로 버킷 점수를 계산해 상위 n종목을 골라
+      다음 달 말까지 동일 비중으로 보유한다 (미래 데이터 사용 금지).
+    - 비용·세금·슬리피지는 미반영, 생존 편향 있음(현재 유니버스 기준).
+    - 반환: {"start","end","months","stats","equity"(정규화 100),
+      "benchmark_equity", "holdings_last"} — 데이터가 1년 미만이면 None.
+    - stats는 perf_stats + 월간 승률. 벤치마크가 없으면 stats만 낸다."""
+    names = [k for k, v in (ohlcv or {}).items()
+             if v is not None and not v.empty and "Close" in v.columns]
+    if len(names) < 3:
+        return None
+    closes = {}
+    for k in names:
+        s = pd.Series(ohlcv[k]["Close"]).dropna().astype(float)
+        if len(s) >= 65:
+            closes[k] = s
+    if len(closes) < 3:
+        return None
+    prices = pd.DataFrame(closes).sort_index()
+    end = prices.index[-1]
+    start = end - pd.Timedelta(days=int(years * 365))
+    prices = prices.loc[prices.index >= start]
+    if len(prices) < 252:
+        return None
+    # 월말 리밸런싱 날짜 (마지막 달은 제외 — 보유 기간이 없음)
+    month_ends = prices.resample("M").last().index
+    if len(month_ends) < 7:
+        return None
+    rets = prices.pct_change()
+    equity = pd.Series(dtype=float)
+    holdings_last, cur = [], 100.0
+    prev_date = prices.index[0]
+    for i, rdate in enumerate(month_ends[:-1]):
+        window_end = rdate
+        scores = {}
+        for k in names:
+            w = ohlcv[k].loc[ohlcv[k].index <= window_end].tail(252)
+            mw = {lab: s.loc[s.index <= window_end].tail(252)
+                  for lab, s in (macro or {}).items()}
+            rs = None
+            if regime_scores is not None and not regime_scores.empty:
+                past = regime_scores.loc[regime_scores.index <= window_end]
+                rs = float(past.iloc[-1]) if len(past) else None
+            sc, _, _ = _bucket_score_window(bucket, w, mw, rs)
+            scores[k] = sc
+        top = sorted(scores, key=scores.get, reverse=True)[:n]
+        holdings_last = top
+        nxt = month_ends[i + 1]
+        seg = rets.loc[(rets.index > window_end) & (rets.index <= nxt), top]
+        if seg.empty:
+            continue
+        # 종목별 결측일은 그날 보유 종목으로 가중치를 다시 나눈다
+        w = seg.notna().div(seg.notna().sum(axis=1), axis=0).fillna(0)
+        port_ret = (seg.fillna(0) * w).sum(axis=1)
+        for d, r in port_ret.items():
+            cur *= (1 + float(r))
+            equity.loc[d] = cur
+        prev_date = nxt
+    if equity.empty or len(equity) < 60:
+        return None
+    equity = equity.rename("버킷")
+    stats = perf_stats(equity, 252)
+    monthly = equity.resample("M").last().pct_change().dropna()
+    stats["월간 승률(%)"] = float((monthly > 0).mean() * 100) if len(monthly) else np.nan
+    stats["월 수"] = len(monthly)
+    bench_eq = None
+    if benchmark is not None:
+        b = pd.Series(benchmark).dropna().astype(float)
+        b = b.loc[(b.index >= equity.index[0]) & (b.index <= equity.index[-1])]
+        if len(b) >= 60:
+            bench_eq = (b / b.iloc[0] * 100).rename("벤치마크")
+    return {"start": str(prices.index[0].date()), "end": str(end.date()),
+            "months": len(month_ends) - 1, "stats": stats, "equity": equity,
+            "benchmark_equity": bench_eq, "holdings_last": holdings_last}
+
 def dividend_yield_pct(info: dict):
     """배당수익률을 % 단위로. 결측이면 NaN.
 
@@ -1297,6 +1574,103 @@ def fetch_daily_briefing():
             out["movers_up"], out["movers_down"] = daily_movers(chg)
     except Exception:
         out["failed"].append("추천 종목 조회 실패")
+    # 5) 추천 버킷 + 백테스트: 오늘의 버킷별 상위 종목과, 같은 규칙의
+    #    과거 월간 리밸런싱 시뮬레이션. 3년치 OHLCV·매크로를 한 번에 받아
+    #    1시간 캐시 안에서만 계산한다 (버튼 뒤에서만 실행).
+    out["buckets"] = {}
+    try:
+        # 3) 추천 종목 조회가 실패했으면 flow_by/info_by가 없을 수 있다.
+        flow_by = locals().get("flow_by", {})
+        info_by = locals().get("info_by", {})
+        prices = locals().get("prices", pd.DataFrame())
+        start3y = pd.Timestamp.now() - pd.Timedelta(days=3 * 365)
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(fetch_data, n, start3y): n for n in universe}
+            ohlcv3y = {}
+            for fut in as_completed(futs):
+                try:
+                    d = fut.result()
+                except Exception:
+                    d = None
+                if d is not None and not d.empty and "Close" in d.columns:
+                    ohlcv3y[futs[fut]] = d
+        macro_keys = {"미국 10년물 금리": "미국 10년물 국채금리",
+                      "달러 인덱스": "달러 인덱스 (DXY)",
+                      "VIX": "VIX (공포지수)", "WTI": "WTI 원유",
+                      "반도체 SOX": "필라델피아 반도체 지수"}
+        macro3y, macro_today = {}, {}
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(fetch_data, mk, start3y): lab
+                    for lab, mk in macro_keys.items()}
+            for fut in as_completed(futs):
+                try:
+                    d = fut.result()
+                except Exception:
+                    d = None
+                if d is not None and not d.empty and "Close" in d.columns:
+                    macro3y[futs[fut]] = pd.Series(d["Close"]).dropna()
+                    macro_today[futs[fut]] = macro3y[futs[fut]]
+        # 벤치마크: S&P500 50% + KOSPI 50% (정규화 후 평균)
+        bench = None
+        try:
+            b_us = _daily_close_frame(["^GSPC"], start3y)
+            b_kr = _daily_close_frame(["^KS11"], start3y)
+            if not b_us.empty and not b_kr.empty:
+                bu = (b_us.iloc[:, 0] / b_us.iloc[0, 0]).rename("us")
+                bk = (b_kr.iloc[:, 0] / b_kr.iloc[0, 0]).rename("kr")
+                bench = pd.concat([bu, bk], axis=1).mean(axis=1)
+        except Exception:
+            bench = None
+        # 오늘의 버킷별 점수 (최근 120일 윈도우)
+        for bucket_name, rule in [
+                ("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
+                ("시황", "현재 레짐(Risk-On/Off)에 맞는 수급 종목. CMF·MFI·거래량 급증·OBV + 레짐 적합."),
+                ("매크로", "종목의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 종목.")]:
+            rows = []
+            for name in universe:
+                if name not in prices.columns:
+                    continue
+                w = ohlcv3y.get(name)
+                win = w.tail(120) if w is not None and not w.empty else None
+                if win is None or len(win) < 65:
+                    win = pd.DataFrame({"Close": prices[name]})
+                if bucket_name == "기술적":
+                    sc, rs, cs = bucket_technical_score(win["Close"])
+                elif bucket_name == "시황":
+                    m = daily_pick_metrics(win["Close"],
+                                           flow_by.get(name, {}), info_by.get(name))
+                    if m is None:
+                        continue
+                    sc, rs, cs = bucket_flow_score(m, out["regime_score"])
+                else:
+                    sc, rs, cs, _ = bucket_macro_score(
+                        win["Close"], macro_today, {"미국 10년물 금리": "diff"})
+                rows.append({"종목": name, "시장": "미국" if name in DAILY_UNIVERSE_US else "한국",
+                             "버킷 점수": round(float(sc), 1),
+                             "근거": " · ".join(rs) if rs else "—",
+                             "주의": " · ".join(cs) if cs else "—"})
+            bdf = pd.DataFrame(rows)
+            if bdf.empty:
+                out["buckets"][bucket_name] = {"rule": rule, "picks": pd.DataFrame(),
+                                               "backtest": None}
+                continue
+            bdf = bdf.sort_values("버킷 점수", ascending=False).reset_index(drop=True)
+            top = pd.concat([
+                daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "미국", 3),
+                daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "한국", 3),
+            ], ignore_index=True) if not bdf.empty else pd.DataFrame()
+            bt = None
+            try:
+                bt = bucket_backtest(ohlcv3y, macro3y, bucket_name,
+                                     regime_scores=None, benchmark=bench,
+                                     n=5, years=3)
+            except Exception:
+                bt = None
+            if bt is None:
+                out["failed"].append(f"{bucket_name} 버킷 백테스트 데이터 부족")
+            out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": bt}
+    except Exception:
+        out["failed"].append("추천 버킷 계산 실패")
     return out
 
 # ============================================================
@@ -2413,8 +2787,8 @@ with tab9:
                                      for lab, c, z in brief["regime_top"])
                 st.markdown(f"가장 크게 작용한 요인: {top_txt}")
             st.caption("자세한 팩터별 기여도와 히스토리는 글로벌 비교 탭에서 확인하세요.")
-        # 3) 추천 종목
-        st.markdown("#### 오늘의 추천 종목 — 규칙 기반 점수")
+        # 3) 추천 종목 Top 10 (종합 점수) — 아래 버킷 섹션과 별개
+        st.markdown("#### 오늘의 추천 종목 Top 10 — 종합 점수")
         st.markdown("점수 = 모멘텀(30) + 수급(30) + 밸류에이션(20) + 레짐 적합(20).")
         st.markdown("Risk-Off 국면이면 저변동성·배당에, Risk-On 국면이면 모멘텀에 가점을 줍니다.")
         st.caption("각 종목의 근거·주의를 표 아래 목록에서도 확인하세요. 추천은 투자 자문이 아닙니다.")
@@ -2430,6 +2804,58 @@ with tab9:
                 for _, r in dfp.iterrows():
                     st.markdown(f"- **{r['종목']}** ({r['데일리 점수']}점): {r['근거']}"
                                 + (f"  \n  ⚠️ 주의: {r['주의']}" if r["주의"] != "—" else ""))
+        # 3-1) 추천 종목 — 전략별 버킷 + 백테스트 (뭉뚱그리지 않고 칸별로)
+        st.markdown("#### 🎯 추천 종목 — 전략별 버킷 + 백테스트")
+        st.markdown("같은 종목이라도 고른 이유가 다릅니다. 버킷마다 규칙·상위 종목·"
+                    "과거 백테스트를 함께 보여줍니다. 백테스트는 시뮬레이션이며 "
+                    "과거 성과가 미래 수익을 보장하지 않습니다.")
+        buckets = brief.get("buckets", {})
+        if not buckets:
+            st.info("버킷 데이터를 계산하지 못했습니다. 잠시 후 다시 실행해 주세요.")
+        for bname, brule in [("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
+                             ("시황", "현재 레짐(Risk-On/Off)에 맞는 수급 종목. CMF·MFI·거래량 급증·OBV + 레짐 적합."),
+                             ("매크로", "종목의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 종목.")]:
+            b = buckets.get(bname, {})
+            st.markdown(f"##### {bname} 추천 — {b.get('rule', brule)}")
+            picks_b = b.get("picks")
+            if picks_b is None or picks_b.empty:
+                st.info("이 버킷의 추천 종목을 계산하지 못했습니다.")
+            else:
+                cols_b = ["종목", "시장", "버킷 점수"] if "버킷 점수" in picks_b.columns else list(picks_b.columns)
+                st.dataframe(picks_b[cols_b], width="stretch", hide_index=True)
+                for _, r in picks_b.iterrows():
+                    st.markdown(f"- **{r['종목']}** ({r['버킷 점수']}점): {r['근거']}"
+                                + (f"  \n  ⚠️ 주의: {r['주의']}" if r["주의"] != "—" else ""))
+            bt = b.get("backtest")
+            if bt is None:
+                st.caption("백테스트: 데이터가 부족해 이번에는 계산하지 못했습니다 "
+                           "(3년치 가격 데이터가 1년 미만이거나 조회 실패).")
+            else:
+                st.markdown("**백테스트 — 같은 규칙, 월말 리밸런싱, 동일 비중 상위 5종목 "
+                            f"(벤치마크: S&P500 50% + KOSPI 50%) · 기간 {bt['start']} ~ {bt['end']} "
+                            f"· {bt['months']}개월 · 거래비용·세금·슬리피지 미반영 · 현재 유니버스 기준(생존 편향 있음)**")
+                stt = bt["stats"]
+                metric_row([
+                    ("누적 수익률", pct(stt.get("total_return"))),
+                    ("연환산 수익률(CAGR)", pct(stt.get("cagr"))),
+                    ("변동성(연)", pct(stt.get("vol"))),
+                    ("샤프 지수", f"{stt.get('sharpe', np.nan):.2f}" if not np.isnan(stt.get("sharpe", np.nan)) else "—"),
+                    ("최대 낙폭(MDD)", pct(stt.get("mdd"))),
+                    (f"월간 승률({stt.get('월 수', 0)}개월)", f"{stt.get('월간 승률(%)', np.nan):.0f}%" if not np.isnan(stt.get("월간 승률(%)", np.nan)) else "—"),
+                ], per_row=3)
+                eq = bt["equity"]
+                fig_bt = go.Figure()
+                fig_bt.add_trace(go.Scatter(x=eq.index, y=eq.values, name=f"{bname} 버킷",
+                                            line=dict(color=NAVY, width=2)))
+                if bt.get("benchmark_equity") is not None:
+                    be = bt["benchmark_equity"]
+                    fig_bt.add_trace(go.Scatter(x=be.index, y=be.values, name="벤치마크(S&P500 50% + KOSPI 50%)",
+                                                line=dict(color=GOLD, width=2, dash="dash")))
+                fig_bt.update_layout(yaxis_title="누적 가치 (시작=100)")
+                st.plotly_chart(style_fig(fig_bt, height=380,
+                                          title=f"{bname} 버킷 백테스트 — 누적 수익률 vs 벤치마크"),
+                                width="stretch")
+                st.caption(f"마지막 리밸런싱 보유 종목: {', '.join(bt.get('holdings_last', [])) or '—'}")
         # 4) 오늘의 급등·급락 (같은 유니버스)
         st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 30종목 기준)")
         mc1, mc2 = st.columns(2)
