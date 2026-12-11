@@ -185,6 +185,10 @@ MACRO_DICT = {
     "필라델피아 반도체 지수": {"ticker": "^SOX", "source": "yf"},
     "대만 가권 지수 (TSMC 중심)": {"ticker": "^TWII", "source": "yf"},
     "WTI 원유": {"ticker": "CL=F", "source": "yf"},
+    # 데일리 지수용 WTI 현물: CL=F 야후 선물 종가가 클라우드에서 2.94처럼
+    # 잘못된 레벨로 들어온 사례가 있어, 데일리 "오늘 시장 한눈에"는 FRED
+    # 현물가(DCOILWTICO)를 쓴다. 레짐·매크로 분석은 변화율 기반이라 CL=F 유지.
+    "WTI 원유 현물": {"ticker": "FRED:DCOILWTICO", "source": "fdr"},
     "브렌트유 (Brent)": {"ticker": "BZ=F", "source": "yf"},
     "구리 (Copper)": {"ticker": "HG=F", "source": "yf"},
     "금 (Gold)": {"ticker": "GC=F", "source": "yf"},
@@ -1276,20 +1280,66 @@ def _fx_quote(currency):
         return (f"{ccy}USD=X", True)
     return None
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def _fx_per_usd(currency):
-    """종목 통화 1달러당 단위(예: KRW→1470, TWD→31, EUR→0.85). 실패 시 NaN."""
+def _fx_from_close(close, invert: bool):
+    """환율 종가 시리즈 -> 통화 1달러당 단위. 비었거나 0 이하면 NaN."""
     try:
-        q = _fx_quote(currency)
-        if q is None:
-            return 1.0 if str(currency or "").upper() == "USD" else np.nan
-        ticker, invert = q
-        p = float(yf.Ticker(ticker).fast_info["last_price"])
+        s = pd.Series(close).dropna()
+        if s.empty:
+            return np.nan
+        p = float(s.iloc[-1])
         if invert:
             return 1.0 / p if p > 0 else np.nan
         return p if p > 0 else np.nan
     except Exception:
         return np.nan
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fx_per_usd(currency):
+    """종목 통화 1달러당 단위(예: KRW→1470, TWD→31, EUR→0.85). 실패 시 NaN.
+
+    fast_info는 Streamlit Cloud에서 Yahoo 차단을 만나 NaN을 돌려주는 경우가
+    있어(삼성전자 시총이 원화 단위 그대로 표시됨) yf.download 종가를 쓴다.
+    KRW는 FDR USD/KRW로 한 번 더 폴백한다.
+    """
+    try:
+        q = _fx_quote(currency)
+        if q is None:
+            return 1.0 if str(currency or "").upper() == "USD" else np.nan
+        ticker, invert = q
+        try:
+            df = yf.download(ticker, period="5d", progress=False, auto_adjust=False)
+            if df is not None and not df.empty:
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = df.columns.get_level_values(0)
+                if "Close" in df.columns:
+                    v = _fx_from_close(df["Close"], invert)
+                    if not np.isnan(v):
+                        return v
+        except Exception:
+            pass
+        if str(currency or "").upper() == "KRW" and fdr is not None:
+            try:
+                s = fdr.DataReader("USD/KRW",
+                                   pd.Timestamp.now() - pd.Timedelta(days=10))
+                if s is not None and not s.empty:
+                    col = "Close" if "Close" in s.columns else s.columns[0]
+                    v = _fx_from_close(s[col], False)
+                    if not np.isnan(v):
+                        return v
+            except Exception:
+                pass
+        return np.nan
+    except Exception:
+        return np.nan
+
+def _statement_currency(info: dict):
+    """재무제표 통화. ADR처럼 상장 통화(USD)와 재무제표 통화(TWD)가 다를 수
+    있어 financialCurrency를 우선 쓰고, 없으면 currency로 폴백한다.
+    TSM이 대표 사례: 티커는 NYSE ADR(USD)이지만 재무제표는 TWD라,
+    currency 기준으로 환산하면 PBR 0.31 왜곡이 그대로 남는다."""
+    if not info:
+        return None
+    return info.get("financialCurrency") or info.get("currency")
 
 def _fetch_one_fundamental(name: str, is_target: bool):
     """종목 1개 펀더멘털. info 우선, 핵심 지표가 하나라도 비면 재무제표로 보완."""
@@ -1308,20 +1358,28 @@ def _fetch_one_fundamental(name: str, is_target: bool):
         try:
             mcap = np.nan
             # 시총은 info 행 값(valuation_row_from_info에서 이미 달러로 환산됨)을
-            # 우선 사용한다. fast_info 시총은 이미 달러 단위인 것으로 보인다:
-            # 이전 코드는 KRW 종목이라 보고 환율로 나눴는데, 그 경우 PER이
-            # 1,470배 작아지는 오류(삼성전자 PER 0.02)가 실제로 관측됐다.
-            # 따라서 fast_info 값에는 환율을 나누지 않는다. 시총 단위가
-            # 어긋나도 valuation_row_from_statements의 sanity 범위가
-            # 쓰레기 배수를 NaN으로 막는다.
+            # 우선 사용한다. info 행이 없을 때만 fast_info 시총을 쓰는데, 이 값은
+            # 상장 통화 단위이므로(삼성전자 1.15e15원 사례) fx로 달러 환산한다.
+            # 예전 코드는 fast_info 시총을 이미 달러 단위로 보고 나눈 적도,
+            # 안 나눈 적도 있어 PER 0.02 오류와 시총 원화 표시가 번갈아 나왔다.
+            mcap_from_fastinfo = False
             if row is not None and not np.isnan(row["시총(10억$)"]):
                 mcap = row["시총(10억$)"] * 1e9
             else:
                 try:
                     mcap = float(tk.fast_info["market_cap"])
+                    mcap_from_fastinfo = True
                 except Exception:
                     pass
-            fx = _fx_per_usd(info.get("currency"))
+            fx_mcap = _fx_per_usd(info.get("currency"))
+            if mcap_from_fastinfo and info.get("currency") not in (None, "USD") \
+                    and isinstance(fx_mcap, float) and not np.isnan(fx_mcap) \
+                    and fx_mcap > 0:
+                mcap = mcap / fx_mcap
+            # 재무제표 환산은 financialCurrency 기준: TSM처럼 ADR(USD 상장)에
+            # 재무제표가 TWD인 경우 currency 기준으로는 환산이 안 돼 PBR 0.31이
+            # 그대로 남는다. 없으면 currency로 폴백.
+            fx_stmt = _fx_per_usd(_statement_currency(info))
             inc, bal = tk.income_stmt, tk.balance_sheet
             stmt = valuation_row_from_statements(
                 name, mcap,
@@ -1331,7 +1389,7 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                 _statement_value(inc, ["Operating Income", "Total Operating Income As Reported"]),
                 _statement_value(inc, ["Total Revenue", "Operating Revenue"]),
                 is_target,
-                fx_per_usd=fx)
+                fx_per_usd=fx_stmt)
             if stmt is not None:
                 if row is None:
                     return stmt
@@ -1421,7 +1479,7 @@ DAILY_INDEX = [
     ("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11"), ("S&P500", "^GSPC"),
     ("나스닥", "^IXIC"), ("다우", "^DJI"), ("VIX", "VIX (공포지수)"),
     ("달러인덱스", "달러 인덱스 (DXY)"), ("원/달러", "원/달러 환율"),
-    ("WTI", "WTI 원유"), ("금", "금 (Gold)"),
+    ("WTI", "WTI 원유 현물"), ("금", "금 (Gold)"),
     ("미국 10년물", "미국 10년물 국채금리"),
 ]
 
