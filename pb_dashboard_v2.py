@@ -1123,13 +1123,14 @@ def rank_screener(df: pd.DataFrame, factor_labels, factor_config: dict) -> tuple
     return df_rank, rank_columns
 
 def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
-                            fx_krw_per_usd: float = np.nan):
+                            fx_per_usd: float = np.nan):
     """yfinance info dict -> 밸류에이션 표 1행. 정보가 부실하면 None.
 
     비율 지표는 소수(0.15)를 퍼센트(15)로 바꾼다. 값이 정확히 0인 경우도
     유효한 값으로 유지한다(예전 코드는 0인 ROE·이익률을 결측 처리했다).
     배당수익률 결측은 0이 아니라 NaN으로 둔다(무배당과 조회 실패 구분).
-    국내 종목은 Yahoo 시총이 원화 단위이므로 fx_krw_per_usd(원/달러)로
+    Yahoo 시총(marketCap)은 종목 통화 단위이므로, USD가 아니면
+    fx_per_usd(종목 통화 1달러당 단위, 예: KRW 1470·TWD 31·EUR 0.85)로
     나눠 달러로 환산한다. PBR 50배 초과·PER 500배 초과는 Yahoo 오값일
     가능성이 커 결측으로 둔다(실제 PBR이 50배를 넘는 경우는 드물다).
     하한도 둔다: PER 0.5배 미만·PBR 0.1배 미만·PSR 0.02배 미만은
@@ -1145,9 +1146,10 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
         v = _num(key)
         return v * 100 if not np.isnan(v) else np.nan
     mcap = _num("marketCap")
-    if info.get("currency") == "KRW" and isinstance(fx_krw_per_usd, float) \
-            and not np.isnan(fx_krw_per_usd) and fx_krw_per_usd > 0:
-        mcap = mcap / fx_krw_per_usd
+    if info.get("currency") not in (None, "USD") \
+            and isinstance(fx_per_usd, float) and not np.isnan(fx_per_usd) \
+            and fx_per_usd > 0:
+        mcap = mcap / fx_per_usd
     def _sane(v, lo, cap):
         if np.isnan(v):
             return v
@@ -1169,16 +1171,17 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
 
 def valuation_row_from_statements(name: str, market_cap, net_income, equity,
                                   operating_income, revenue, is_target: bool = False,
-                                  fx_krw_per_usd: float = np.nan):
+                                  fx_per_usd: float = np.nan):
     """재무제표 수치 -> 밸류에이션 1행 (info 조회가 비었을 때의 실데이터 폴백).
 
     PER=시총/순이익, PBR=시총/자기자본, ROE=순이익/자기자본,
     영업이익률=영업이익/매출. 분모가 0·결측이면 해당 지표만 NaN.
     전부 계산 불가하면 None.
-    시총은 달러 단위로 들어온다고 가정한다. 재무제표 수치가 원화인 경우
-    fx_krw_per_usd(원/달러)로 나눠 달러로 통일해야 한다 — 나누지 않으면
-    시총(달러)/순이익(원화)처럼 단위가 섞여 PER·PBR이 환율(약 1,470배)만큼
-    작아진다. 호출 측은 종목 통화가 KRW일 때만 fx를 넘긴다.
+    시총은 달러 단위로 들어온다고 가정한다. 재무제표 수치가 달러가 아닌
+    종목 통화(KRW·TWD·EUR 등)인 경우 fx_per_usd(종목 통화 1달러당 단위)로
+    나눠 달러로 통일해야 한다 — 나누지 않으면 시총(달러)/순이익(현지 통화)
+    처럼 단위가 섞여 PER·PBR이 환율만큼 작아진다(TSM PBR 0.31 사례:
+    TWD 자기자본을 달러로 오인). 호출 측은 종목 통화의 fx를 넘긴다.
     계산된 배수에도 상·하한 sanity를 둔다: 시총 단위가 어긋나면
     PER·PBR이 환율 배수만큼 튀므로, 범위 밖 값은 쓰레기값으로 보고
     NaN으로 둔다(실제처럼 표시하지 않음).
@@ -1187,10 +1190,10 @@ def valuation_row_from_statements(name: str, market_cap, net_income, equity,
         return float(v) if isinstance(v, (int, float)) and not np.isnan(v) else np.nan
     mc, ni, eq = _f(market_cap), _f(net_income), _f(equity)
     oi, rev = _f(operating_income), _f(revenue)
-    if isinstance(fx_krw_per_usd, float) and not np.isnan(fx_krw_per_usd) \
-            and fx_krw_per_usd > 0:
-        ni, eq, oi, rev = ni / fx_krw_per_usd, eq / fx_krw_per_usd, \
-            oi / fx_krw_per_usd, rev / fx_krw_per_usd
+    if isinstance(fx_per_usd, float) and not np.isnan(fx_per_usd) \
+            and fx_per_usd > 0:
+        ni, eq, oi, rev = ni / fx_per_usd, eq / fx_per_usd, \
+            oi / fx_per_usd, rev / fx_per_usd
     def _ratio(a, b):
         return a / b if not (np.isnan(a) or np.isnan(b) or b == 0) else np.nan
     def _sane_ratio(v, lo, cap):
@@ -1249,11 +1252,42 @@ def _statement_value(df, labels):
         pass
     return np.nan
 
+def _fx_quote(currency):
+    """종목 통화 -> Yahoo 환율 티커와 역수 여부. (ticker, invert) 또는 None.
+
+    직접 표시(통화/달러, 예: KRW=X=1470): KRW·TWD·JPY·CNY 등.
+    역표시(달러/통화, 예: EURUSD=X=1.17 -> fx=1/1.17≈0.85): EUR·GBP·AUD·NZD.
+    USD면 fx=1.0이라 환산이 필요 없고, 목록에 없으면 None(환산 안 함).
+    """
+    if not currency:
+        return None
+    ccy = str(currency).upper()
+    if ccy == "USD":
+        return None
+    direct = {"KRW", "TWD", "JPY", "CNY", "HKD", "INR", "BRL", "MXN", "SGD",
+              "THB", "IDR", "PHP", "MYR", "VND", "ZAR", "TRY", "PLN", "CZK",
+              "SEK", "NOK", "DKK", "HUF", "ILS", "AED", "SAR", "QAR", "KWD",
+              "CHF", "CLP", "COP", "PEN", "ARS", "EGP", "PKR", "BDT", "LKR",
+              "UAH", "RON", "BGN", "ISK"}
+    inverse = {"EUR", "GBP", "AUD", "NZD"}
+    if ccy in direct:
+        return (f"{ccy}=X", False)
+    if ccy in inverse:
+        return (f"{ccy}USD=X", True)
+    return None
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def _usd_krw_rate():
-    """원/달러 환율(KRW=X). 실패 시 NaN."""
+def _fx_per_usd(currency):
+    """종목 통화 1달러당 단위(예: KRW→1470, TWD→31, EUR→0.85). 실패 시 NaN."""
     try:
-        return float(yf.Ticker("KRW=X").fast_info["last_price"])
+        q = _fx_quote(currency)
+        if q is None:
+            return 1.0 if str(currency or "").upper() == "USD" else np.nan
+        ticker, invert = q
+        p = float(yf.Ticker(ticker).fast_info["last_price"])
+        if invert:
+            return 1.0 / p if p > 0 else np.nan
+        return p if p > 0 else np.nan
     except Exception:
         return np.nan
 
@@ -1264,7 +1298,8 @@ def _fetch_one_fundamental(name: str, is_target: bool):
     info = {}
     try:
         info = tk.info or {}
-        row = valuation_row_from_info(name, info, is_target, _usd_krw_rate())
+        row = valuation_row_from_info(name, info, is_target,
+                                      _fx_per_usd(info.get("currency")))
     except Exception:
         row = None
     core_missing = row is None or any(
@@ -1286,8 +1321,7 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                     mcap = float(tk.fast_info["market_cap"])
                 except Exception:
                     pass
-            fx = _usd_krw_rate()
-            is_krw = info.get("currency") == "KRW"
+            fx = _fx_per_usd(info.get("currency"))
             inc, bal = tk.income_stmt, tk.balance_sheet
             stmt = valuation_row_from_statements(
                 name, mcap,
@@ -1297,7 +1331,7 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                 _statement_value(inc, ["Operating Income", "Total Operating Income As Reported"]),
                 _statement_value(inc, ["Total Revenue", "Operating Revenue"]),
                 is_target,
-                fx_krw_per_usd=fx if is_krw else np.nan)
+                fx_per_usd=fx)
             if stmt is not None:
                 if row is None:
                     return stmt
