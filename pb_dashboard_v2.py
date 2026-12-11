@@ -264,30 +264,19 @@ def find_theme_and_peers(target: str):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_data(name_or_ticker: str, start_date):
-    """종목명 / 티커 / 매크로 이름 -> OHLCV DataFrame (실패 시 None)."""
+    """종목명 / 티커 / 매크로 이름 -> OHLCV DataFrame (실패 시 None).
+
+    매크로 지표를 먼저 본다. 한글 이름("금 (Gold)", "WTI 원유 현물" 등)은
+    한국 종목 분기로 빠지면 get_yf_ticker가 공백 포함 문자열을 그대로
+    야후에 넘기고, yfinance는 티커를 공백으로 쪼개 다운로드한다.
+    그래서 "WTI 원유 현물"이 W&T Offshore(NYSE:WTI, 약 $2.94) 주가로
+    조회되는 등 잘못된 시리즈가 들어왔고, 나머지 한글 매크로는 전부
+    빈 결과였다. MACRO_DICT 키는 종목명이 아니므로 먼저 처리한다.
+    티커에 공백이 있으면 야후 다운로드를 아예 건너뛴다(공백 포함 티커는
+    존재하지 않으며, 쪼개지면 엉뚱한 종목을 가져올 수 있다)."""
     try:
         df = None
-        krx_symbol = None
-        if needs_krx_lookup(name_or_ticker):
-            krx_df = _get_krx_df()
-            if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
-                krx_symbol = krx_df[krx_df["Name"] == name_or_ticker]["Code"].values[0]
-        if krx_symbol is not None or needs_krx_lookup(name_or_ticker):
-            # 한국 종목은 야후(.KS/.KQ)를 먼저 시도한다. 예전에는 KRX 종목을
-            # FDR DataReader로만 받아 Streamlit Cloud 해외 IP에서 막히면
-            # 데일리 한국 종목 12개가 전원 조회 실패했다. 야후가 비면 FDR로 폴백.
-            try:
-                if yf is not None:
-                    df = yf.download(get_yf_ticker(name_or_ticker), start=start_date,
-                                     progress=False, auto_adjust=False)
-            except Exception:
-                df = None
-            if (df is None or df.empty) and krx_symbol is not None and fdr is not None:
-                try:
-                    df = fdr.DataReader(krx_symbol, start_date)
-                except Exception:
-                    df = None
-        elif name_or_ticker in MACRO_DICT:
+        if name_or_ticker in MACRO_DICT:
             info = MACRO_DICT[name_or_ticker]
             if info["source"] == "fdr":
                 if fdr is None:
@@ -298,9 +287,35 @@ def fetch_data(name_or_ticker: str, start_date):
                     return None
                 df = yf.download(info["ticker"], start=start_date, progress=False, auto_adjust=False)
         else:
-            if yf is None:
-                return None
-            df = yf.download(str(name_or_ticker).upper(), start=start_date, progress=False, auto_adjust=False)
+            krx_symbol = None
+            if needs_krx_lookup(name_or_ticker):
+                krx_df = _get_krx_df()
+                if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
+                    krx_symbol = krx_df[krx_df["Name"] == name_or_ticker]["Code"].values[0]
+            if krx_symbol is not None or needs_krx_lookup(name_or_ticker):
+                # 한국 종목은 야후(.KS/.KQ)를 먼저 시도한다. 예전에는 KRX 종목을
+                # FDR DataReader로만 받아 Streamlit Cloud 해외 IP에서 막히면
+                # 데일리 한국 종목 12개가 전원 조회 실패했다. 야후가 비면 FDR로 폴백.
+                try:
+                    if yf is not None:
+                        tk = get_yf_ticker(name_or_ticker)
+                        if " " not in tk:
+                            df = yf.download(tk, start=start_date,
+                                             progress=False, auto_adjust=False)
+                except Exception:
+                    df = None
+                if (df is None or df.empty) and krx_symbol is not None and fdr is not None:
+                    try:
+                        df = fdr.DataReader(krx_symbol, start_date)
+                    except Exception:
+                        df = None
+            else:
+                if yf is None:
+                    return None
+                tk = str(name_or_ticker).upper()
+                if " " in tk:
+                    return None
+                df = yf.download(tk, start=start_date, progress=False, auto_adjust=False)
         if df is None or df.empty:
             return None
         if isinstance(df.columns, pd.MultiIndex):
