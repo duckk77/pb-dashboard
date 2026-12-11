@@ -1091,6 +1091,33 @@ def dividend_yield_pct(info: dict):
         return float(v) if abs(v) > 0.5 else float(v) * 100
     return np.nan
 
+def _checked_dividend_yield_pct(info: dict):
+    """배당수익률(%) 항목 간 교차 검증. Yahoo 보고값만으로는 삼성전자
+    배당 9.85%(실제 약 0.8%) 같은 오값을 걸러낼 수 없다.
+
+    dividendRate(연간 주당 배당, Yahoo 명세상 연간)와 주가
+    (regularMarketPrice/previousClose/currentPrice)가 있으면 내재
+    수익률(dividendRate/주가)을 계산해 보고값과 비교한다. 2배 넘게
+    어긋나면 내재값이 0~15% 범위일 때 내재값을 쓴다.
+    교차 검증이 안 되면 이 탭의 대형주 유니버스 기준 8% 초과는
+    결측으로 둔다(빈칸이 틀린 값보다 낫다). 결측이면 NaN.
+    """
+    reported = dividend_yield_pct(info)
+    if np.isnan(reported):
+        return np.nan
+    price = None
+    for k in ("regularMarketPrice", "previousClose", "currentPrice"):
+        v = info.get(k)
+        if isinstance(v, (int, float)) and not np.isnan(v) and v > 0:
+            price = float(v)
+            break
+    dr = info.get("dividendRate")
+    if isinstance(dr, (int, float)) and not np.isnan(dr) and dr > 0 and price:
+        implied = float(dr) / price * 100
+        if 0 <= implied <= 15 and (reported > implied * 2 or reported < implied / 2):
+            return implied
+    return reported if reported <= 8.0 else np.nan
+
 def screener_row_from_info(name: str, info: dict):
     """yfinance info dict -> 스크리너 1행. 정보가 부실하면 None.
 
@@ -1155,6 +1182,10 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
     하한도 둔다: PER 0.5배 미만·PBR 0.1배 미만·PSR 0.02배 미만은
     Yahoo 오값(예: 삼성전자 trailingPE 0.02)일 가능성이 커 결측으로
     둬야 재무제표 보완이 채울 수 있다.
+    항목 간 교차 검증도 한다: Fwd PER이 TTM PER의 1/3 미만이면 오값
+    (삼성전자 Fwd 2.32 vs TTM 25.88), 매출성장률이 100%를 넘으면
+    대형주 기준 비현실적이라 결측으로 둔다. 배당수익률은
+    _checked_dividend_yield_pct로 dividendRate/주가와 대조한다.
     """
     if not info or len(info) < 5:
         return None
@@ -1173,16 +1204,23 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
         if np.isnan(v):
             return v
         return v if lo <= v <= cap else np.nan
+    ttm_per = _sane(_num("trailingPE"), 0.5, 500)
+    fwd_per = _sane(_num("forwardPE"), 0.5, 500)
+    if not (np.isnan(ttm_per) or np.isnan(fwd_per)) and fwd_per < ttm_per * 0.35:
+        fwd_per = np.nan  # Fwd가 TTM의 1/3 미만이면 Yahoo 오값
+    rev_growth = _pct_field("revenueGrowth")
+    if not np.isnan(rev_growth) and rev_growth > 100:
+        rev_growth = np.nan  # 대형주 매출성장률 100% 초과는 비현실적
     return {
         "종목명": name,
-        "PER(TTM)": _sane(_num("trailingPE"), 0.5, 500),
-        "Fwd PER": _sane(_num("forwardPE"), 0.5, 500),
+        "PER(TTM)": ttm_per,
+        "Fwd PER": fwd_per,
         "PBR": _sane(_num("priceToBook"), 0.1, 50),
         "PSR": _sane(_num("priceToSalesTrailing12Months"), 0.02, 200),
         "ROE(%)": _pct_field("returnOnEquity"),
         "영업이익률(%)": _pct_field("operatingMargins"),
-        "매출성장률(%)": _pct_field("revenueGrowth"),
-        "배당수익률(%)": dividend_yield_pct(info),
+        "매출성장률(%)": rev_growth,
+        "배당수익률(%)": _checked_dividend_yield_pct(info),
         "시총(10억$)": mcap / 1e9 if not np.isnan(mcap) else np.nan,
         "대상여부": "대상" if is_target else "피어",
         "데이터 출처": "Yahoo info",
