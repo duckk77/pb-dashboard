@@ -23,10 +23,9 @@ try:
     import yfinance as yf
 except Exception:
     yf = None
-try:
-    from pykrx import stock as krx_stock
-except Exception:
-    krx_stock = None
+# pykrx는 import만으로도 무겁고, 탭8에서만 쓴다. 앱 시작 시 불러오지 않고
+# 탭8에서 필요할 때만 지연 import한다(첫 로딩 단축).
+krx_stock = None
 
 # ============================================================
 # 0. 페이지 / 테마 설정
@@ -218,12 +217,24 @@ def load_krx_data():
     except Exception:
         return pd.DataFrame(columns=["Name", "Code", "Market"])
 
-krx_df = load_krx_data()
+def needs_krx_lookup(name_or_ticker: str) -> bool:
+    """한글 종목명처럼 KRX 상장 목록 조회가 필요한 경우에만 True.
+    영문 티커(NVDA, 069500.KS 등)는 목록 조회 없이 그대로 쓴다.
+    예전에는 앱 시작 시 KRX 전체 목록(FDR StockListing)을 무조건 내려받아
+    첫 로딩을 잡아먹었다."""
+    s = str(name_or_ticker)
+    return any("\uac00" <= ch <= "\ud7a3" for ch in s)
+
+def _get_krx_df():
+    """KRX 상장 목록(1시간 캐시). 한글 종목명이 나올 때만 처음 불러온다."""
+    return load_krx_data()
 
 def get_yf_ticker(name_or_ticker: str) -> str:
-    if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
-        row = krx_df[krx_df["Name"] == name_or_ticker].iloc[0]
-        return f"{row['Code']}.KS" if row["Market"] in ["KOSPI", "KOSPI200"] else f"{row['Code']}.KQ"
+    if needs_krx_lookup(name_or_ticker):
+        krx_df = _get_krx_df()
+        if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
+            row = krx_df[krx_df["Name"] == name_or_ticker].iloc[0]
+            return f"{row['Code']}.KS" if row["Market"] in ["KOSPI", "KOSPI200"] else f"{row['Code']}.KQ"
     return str(name_or_ticker).upper()
 
 def find_theme_and_peers(target: str):
@@ -237,11 +248,15 @@ def fetch_data(name_or_ticker: str, start_date):
     """종목명 / 티커 / 매크로 이름 -> OHLCV DataFrame (실패 시 None)."""
     try:
         df = None
-        if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
+        krx_symbol = None
+        if needs_krx_lookup(name_or_ticker):
+            krx_df = _get_krx_df()
+            if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
+                krx_symbol = krx_df[krx_df["Name"] == name_or_ticker]["Code"].values[0]
+        if krx_symbol is not None:
             if fdr is None:
                 return None
-            symbol = krx_df[krx_df["Name"] == name_or_ticker]["Code"].values[0]
-            df = fdr.DataReader(symbol, start_date)
+            df = fdr.DataReader(krx_symbol, start_date)
         elif name_or_ticker in MACRO_DICT:
             info = MACRO_DICT[name_or_ticker]
             if info["source"] == "fdr":
@@ -270,13 +285,28 @@ def fetch_data(name_or_ticker: str, start_date):
         return None
 
 def fetch_multi(names, start_date):
-    """여러 자산을 종가 DataFrame 하나로 합치기."""
+    """여러 자산을 종가 DataFrame 하나로 합치기.
+
+    예전에는 자산을 하나씩 순차 조회해 자산 수만큼 시간이 걸렸다(6개면 6배).
+    이제 8워커 병렬로 받아 가장 느린 자산 한 번만큼만 걸린다.
+    입력 순서를 유지해 결과가 매번 같은 열 순서로 나온다."""
+    names = list(dict.fromkeys(names))
+    if not names:
+        return pd.DataFrame()
+    fetched = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(fetch_data, a, start_date): a for a in names}
+        for fut in as_completed(futs):
+            try:
+                d = fut.result()
+            except Exception:
+                d = None
+            if d is not None and not d.empty and "Close" in d.columns:
+                fetched[futs[fut]] = d["Close"]
     out = pd.DataFrame()
     for a in names:
-        d = fetch_data(a, start_date)
-        if d is not None and not d.empty and "Close" in d.columns:
-            s = d["Close"]
-            s.name = a
+        if a in fetched:
+            s = fetched[a].rename(a)
             out = s.to_frame() if out.empty else out.join(s, how="outer")
     return out.ffill().dropna(how="all") if not out.empty else out
 
@@ -882,7 +912,8 @@ with tab1:
         st.subheader("종목 · 지표")
         target_t1 = st.text_input("분석할 종목/티커", "NVDA", key="t1")
         chart_type = st.radio("차트 형식", ["봉형식 (Candle)", "선형식 (Line)"], index=0)
-        p_t1 = st.slider("조회 기간(일)", 30, 3650, 1825, step=30, key="t1_slider")
+        # 기본 3년(1095일): 5년치(1825일)보다 다운로드가 가볍고, 길게 보고 싶으면 슬라이더로 늘릴 수 있다
+        p_t1 = st.slider("조회 기간(일)", 30, 3650, 1095, step=30, key="t1_slider")
         s_t1 = pd.Timestamp.now() - pd.Timedelta(days=p_t1)
         st.markdown("---")
         sh_ma = st.checkbox("이동평균선 (MA)", value=True, key="t1_ma")
@@ -1026,23 +1057,30 @@ with tab2:
                 '어디에 있는지(z-score)로 바꿔 하나의 점수로 합칩니다. 50이 중립, 높을수록 위험 선호, 낮을수록 위험 회피입니다.</p>',
                 unsafe_allow_html=True)
     if st.checkbox("레짐 점수 불러오기", value=True, key="t2_regime_on"):
-        with st.spinner("매크로 지표 조회 중..."):
-            regime_start = pd.Timestamp.now() - pd.Timedelta(days=1095)
+        with st.spinner("매크로 지표 조회 중... (병렬 조회)"):
+            # 730일이면 252일 윈도우 + 히스토리를 그리기에 충분하고,
+            # 3년치(1095일)보다 다운로드가 가볍다.
+            regime_start = pd.Timestamp.now() - pd.Timedelta(days=730)
             factor_series = {}
-            copper = gold = None
+            # 구리/금 비율용으로 구리도 함께 받는다. 예전 코드는 구리를
+            # 루프에서 건너뛰고 뒤에서 한 번 더 조회해 중복 호출이 있었다.
+            fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 (Copper)"]
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futs = {ex.submit(fetch_data, mk, regime_start): mk for mk in fetch_keys}
+                series_by_key = {}
+                for fut in as_completed(futs):
+                    try:
+                        d = fut.result()
+                    except Exception:
+                        d = None
+                    if d is not None and not d.empty:
+                        series_by_key[futs[fut]] = d["Close"]
             for label, macro_key, sign, weight in REGIME_FACTORS:
                 if macro_key == "구리/금":
                     continue
-                d = fetch_data(macro_key, regime_start)
-                if d is not None and not d.empty:
-                    factor_series[label] = (d["Close"], sign, weight)
-                    if macro_key == "구리 (Copper)":
-                        copper = d["Close"]
-                    if macro_key == "금 (Gold)":
-                        gold = d["Close"]
-            if copper is None:
-                d = fetch_data("구리 (Copper)", regime_start)
-                copper = d["Close"] if d is not None and not d.empty else None
+                if macro_key in series_by_key:
+                    factor_series[label] = (series_by_key[macro_key], sign, weight)
+            copper, gold = series_by_key.get("구리 (Copper)"), series_by_key.get("금 (Gold)")
             if copper is not None and gold is not None:
                 ratio = (copper / gold).dropna()
                 if len(ratio) >= 20:
@@ -1246,12 +1284,19 @@ with tab2:
                     ("금", "금 (Gold)", "pct"),
                 ]
                 macro_map, transform_map = {}, {}
-                with st.spinner("매크로 지표 조회 중..."):
-                    for label, macro_key, tr in sens_defs:
-                        d = fetch_data(macro_key, sens_start)
-                        if d is not None and not d.empty:
-                            macro_map[label] = d["Close"]
-                            transform_map[label] = tr
+                with st.spinner("매크로 지표 조회 중... (병렬 조회)"):
+                    with ThreadPoolExecutor(max_workers=8) as ex:
+                        sfuts = {ex.submit(fetch_data, mk, sens_start): (lb, mk, tr)
+                                 for lb, mk, tr in sens_defs}
+                        for fut in as_completed(sfuts):
+                            lb, _mk, tr = sfuts[fut]
+                            try:
+                                d = fut.result()
+                            except Exception:
+                                d = None
+                            if d is not None and not d.empty:
+                                macro_map[lb] = d["Close"]
+                                transform_map[lb] = tr
                 sens_df = macro_sensitivity(stock_df["Close"], macro_map, transform_map)
                 if sens_df.empty:
                     st.warning("민감도를 계산할 매크로 데이터가 부족합니다.")
@@ -1311,14 +1356,24 @@ with tab3:
                         '음수 PER은 적자라 \'싸다\'는 뜻이 아니며, 산점도와 피어 중앙값에서 제외합니다. '
                         '시총 단위는 10억 달러이며 국내 종목도 달러 환산값입니다.</p>', unsafe_allow_html=True)
             pl = list(dict.fromkeys([t_a] + [x.strip() for x in pa.split(",") if x.strip()]))
-            if yf is None:
+            # 펀더멘털은 종목마다 info+재무제표를 여러 번 조회해 첫 로딩이 무겁다.
+            # 예전에는 탭을 열지도 않았는데 매번 자동 실행됐다. 버튼을 눌러야
+            # 실행하고, 결과는 1시간 캐시돼 다음 로딩은 바로 표시된다.
+            if st.button("펀더멘털 비교 실행", type="primary", key="t3_run_btn"):
+                st.session_state["t3_run"] = True
+            if not st.session_state.get("t3_run"):
+                st.info("펀더멘털 비교는 종목마다 여러 번 조회해 첫 로딩이 깁니다. "
+                        "위 버튼을 누르면 실행하고, 이후 1시간은 캐시로 바로 표시됩니다.")
+                res, failed_peers = [], []
+            elif yf is None:
                 st.warning("yfinance를 불러오지 못해 펀더멘털 비교를 할 수 없습니다.")
                 res, failed_peers = [], pl
             else:
                 with st.spinner("펀더멘털 로딩 중... (병렬 조회, 1시간 캐시)"):
                     res, failed_peers = fetch_fundamentals(tuple(pl), t_a)
-            kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
-            st.caption(f"조회 시각 {kst:%Y-%m-%d %H:%M} KST · 성공 {len(res)}/{len(pl)}종목")
+            if st.session_state.get("t3_run"):
+                kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+                st.caption(f"조회 시각 {kst:%Y-%m-%d %H:%M} KST · 성공 {len(res)}/{len(pl)}종목")
             if failed_peers:
                 st.caption("조회 실패로 제외된 종목: " + ", ".join(failed_peers)
                            + " (해외 서버에서 Yahoo 조회가 간헐적으로 막힐 수 있습니다)")
@@ -1352,7 +1407,7 @@ with tab3:
                 elif len(vdf) >= 2:
                     st.caption("Fwd PER·ROE가 모두 있는 종목이 2개 미만이라 밸류에이션 맵은 생략했습니다.")
                 download_csv(vdf, "📥 밸류에이션 표 CSV", "valuation_peers.csv")
-            elif yf is not None:
+            elif yf is not None and st.session_state.get("t3_run"):
                 st.warning("펀더멘털 데이터를 가져오지 못했습니다. 잠시 후 다시 시도하거나 종목명을 티커로 바꿔 보세요.")
 
 
@@ -1468,9 +1523,17 @@ with tab5:
                     divs = pd.Series(dtype=float)
                 if divs is None:
                     divs = pd.Series(dtype=float)
+                # 배당 이력이 없거나 조회가 실패하면 yfinance가 날짜가 아닌
+                # RangeIndex인 빈 시리즈를 줄 수 있다. 그대로 두면 아래
+                # 날짜 비교에서 앱 전체가 크래시한다(로컬 스모크에서 확인됨).
+                if len(divs) == 0 or not isinstance(divs.index, pd.DatetimeIndex):
+                    try:
+                        divs.index = pd.to_datetime(divs.index)
+                    except Exception:
+                        divs = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
                 if getattr(divs.index, "tz", None) is not None:
                     divs.index = divs.index.tz_localize(None)
-                divs_5y = divs[divs.index >= start_date_5y]
+                divs_5y = divs[divs.index >= start_date_5y] if len(divs) else divs
                 is_kr = ticker_yf.endswith((".KS", ".KQ"))
                 unit = "원" if is_kr else "$"
 
@@ -1639,8 +1702,10 @@ with tab7:
         show_sim = st.checkbox("시뮬레이션 영역 표시 (가상 데이터)", value=False, key="t7_sim")
     with col_p2:
         p_start_dt = pd.Timestamp.now() - pd.Timedelta(days=p_days)
-        ks200 = fetch_data("^KS200", p_start_dt)
-        kodex = fetch_data("069500.KS", p_start_dt)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_ks = ex.submit(fetch_data, "^KS200", p_start_dt)
+            f_kx = ex.submit(fetch_data, "069500.KS", p_start_dt)
+            ks200, kodex = f_ks.result(), f_kx.result()
         if (ks200 is None or ks200.empty) and (kodex is None or kodex.empty):
             st.warning("KOSPI200/KODEX200 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
         else:
@@ -1722,8 +1787,14 @@ with tab8:
 
     @st.cache_data(ttl=3600, show_spinner=False)
     def fetch_real_krx_etf_data(target_date_str):
+        # pykrx 지연 import: 앱 시작 시가 아니라 이 함수가 처음 불릴 때만 불러온다
+        global krx_stock
         if krx_stock is None:
-            return pd.DataFrame(), pd.DataFrame()
+            try:
+                from pykrx import stock as _krx_stock
+                krx_stock = _krx_stock
+            except Exception:
+                return pd.DataFrame(), pd.DataFrame()
         try:
             df_cap = krx_stock.get_etf_ticker_market_cap(target_date_str)
             df_price = krx_stock.get_etf_ticker_price_juga(target_date_str, target_date_str)
@@ -1733,8 +1804,6 @@ with tab8:
             aum_col = "순자산총액" if "순자산총액" in df_merge.columns else "시가총액"
             df_filtered = df_merge[df_merge[aum_col] >= 50_000_000_000]
             df_top30 = df_filtered.sort_values(by="거래대금", ascending=False).head(30)
-            krx_tickers = krx_stock.get_market_ticker_list(market="ALL")
-            ticker_to_name = {t: krx_stock.get_market_ticker_name(t) for t in krx_tickers}
             rows = []
             for etf_ticker, row in df_top30.iterrows():
                 df_pdf = krx_stock.get_etf_portfolio_deposit_file(etf_ticker, target_date_str)
@@ -1745,10 +1814,21 @@ with tab8:
                             rows.append({
                                 "ETF티커": etf_ticker, "ETF명": row["종목명"], "ETF_AUM": row[aum_col],
                                 "종목티커": stock_ticker,
-                                "종목명": ticker_to_name.get(stock_ticker, f"미분류({stock_ticker})"),
+                                "종목명": "",
                                 "편입비중(%)": weight,
                                 "실질유입액(억원)": row[aum_col] * (weight / 100.0) / 100_000_000,
                             })
+            # 종목명은 실제로 편입된 종목에 대해서만 조회한다. 예전 코드는
+            # 전 종목 목록을 받아 이름까지 전수 조회(수천 번 호출)해
+            # 이 함수가 매번 느렸고, 날짜를 8번 탐색하면 그만큼 반복됐다.
+            for t in {r["종목티커"] for r in rows}:
+                try:
+                    nm = krx_stock.get_market_ticker_name(t)
+                except Exception:
+                    nm = f"미분류({t})"
+                for r in rows:
+                    if r["종목티커"] == t:
+                        r["종목명"] = nm
             return pd.DataFrame(rows), df_top30
         except Exception:
             return pd.DataFrame(), pd.DataFrame()
@@ -1757,22 +1837,34 @@ with tab8:
     if default_date.weekday() >= 5:
         default_date -= datetime.timedelta(days=default_date.weekday() - 4)
     e_date = st.date_input("수급 추적 기준일자", value=default_date)
-    # 기준일에 정산 데이터가 없으면 최근 영업일로 최대 7일 자동 후퇴 탐색
+    # KRX 구성내역 조회는 ETF 30개+전 종목 PDF를 조회해 첫 로딩이 무겁고,
+    # Cloud에서는 차단돼 날짜를 8번 탐색하느라 더 느렸다. 예전에는 탭을
+    # 열지도 않았는데 매번 자동 실행됐다. 버튼을 눌러야 실행하고,
+    # 결과는 1시간 캐시돼 다음 로딩은 바로 표시된다.
+    if st.button("KRX ETF 구성내역 조회", type="primary", key="t8_run_btn"):
+        st.session_state["t8_run"] = True
     df_pdf_master, df_top30_master = pd.DataFrame(), pd.DataFrame()
     used_date = None
-    with st.spinner("KRX ETF 구성내역 조회 중... (없으면 최근 영업일로 자동 탐색)"):
-        for back in range(0, 8):
-            cand = e_date - datetime.timedelta(days=back)
-            if cand.weekday() >= 5:
-                continue
-            df_try, top_try = fetch_real_krx_etf_data(cand.strftime("%Y%m%d"))
-            if not df_try.empty:
-                df_pdf_master, df_top30_master, used_date = df_try, top_try, cand
-                break
-    if used_date is not None and used_date != e_date:
-        st.info(f"{e_date} 데이터가 없어 가장 최근 영업일인 {used_date} 기준으로 표시합니다.")
+    if st.session_state.get("t8_run"):
+        # 기준일에 정산 데이터가 없으면 최근 영업일로 최대 7일 자동 후퇴 탐색
+        with st.spinner("KRX ETF 구성내역 조회 중... (없으면 최근 영업일로 자동 탐색)"):
+            for back in range(0, 8):
+                cand = e_date - datetime.timedelta(days=back)
+                if cand.weekday() >= 5:
+                    continue
+                df_try, top_try = fetch_real_krx_etf_data(cand.strftime("%Y%m%d"))
+                if not df_try.empty:
+                    df_pdf_master, df_top30_master, used_date = df_try, top_try, cand
+                    break
+        if used_date is not None and used_date != e_date:
+            st.info(f"{e_date} 데이터가 없어 가장 최근 영업일인 {used_date} 기준으로 표시합니다.")
+    else:
+        st.info("KRX 구성내역 조회는 ETF 30개와 전 종목 PDF를 조회해 첫 로딩이 깁니다. "
+                "위 버튼을 누르면 실행하고, 이후 1시간은 캐시로 바로 표시됩니다.")
 
-    if df_pdf_master.empty:
+    if not st.session_state.get("t8_run"):
+        pass
+    elif df_pdf_master.empty:
         st.warning("KRX 구성내역을 가져오지 못했습니다. 해외 서버(Streamlit Cloud)에서 KRX 접속이 "
                    "차단되거나 정산이 지연될 때 자주 발생합니다. 아래는 Yahoo 기반 국내 ETF 프록시 화면입니다.")
         # --- 폴백: yfinance 기반 국내 ETF 수급 프록시 ---
@@ -1786,10 +1878,23 @@ with tab8:
             ("261240.KS", "KODEX 미국달러선물"),
         ]
         fb_rows, fb_prices = [], {}
-        with st.spinner("국내 ETF 프록시 조회 중..."):
+        with st.spinner("국내 ETF 프록시 조회 중... (병렬 조회)"):
+            # 7개 ETF를 순차 조회하면 7배가 걸린다. 병렬로 한 번에 받는다.
+            fb_start = pd.Timestamp.now() - pd.Timedelta(days=365)
+            with ThreadPoolExecutor(max_workers=7) as ex:
+                fb_futs = {ex.submit(fetch_data, tk, fb_start): (tk, nm)
+                           for tk, nm in fallback_etfs}
+                fb_data = {}
+                for fut in as_completed(fb_futs):
+                    try:
+                        d = fut.result()
+                    except Exception:
+                        d = None
+                    if d is not None and not d.empty:
+                        fb_data[fb_futs[fut]] = d
             for ticker, name in fallback_etfs:
-                d = fetch_data(ticker, pd.Timestamp.now() - pd.Timedelta(days=365))
-                if d is None or d.empty:
+                d = fb_data.get((ticker, name))
+                if d is None:
                     continue
                 fb_prices[name] = d["Close"]
                 summary, _ = flow_indicators(d)
