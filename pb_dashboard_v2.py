@@ -120,7 +120,7 @@ st.markdown(
     </style>
     <div class="hero">
       <h1>◆ PB 전문 투자 대시보드 <span class="gold">— Private View</span></h1>
-      <p>기술적 분석 · 글로벌 매크로 비교 · 밸류에이션 · 포트폴리오 · 배당 · 퀀트 스크리너 · 파생 관제 · ETF 수급</p>
+      <p>기술적 분석 · 글로벌 매크로 비교 · 밸류에이션 · 포트폴리오 · 배당 · 퀀트 스크리너 · 파생 관제 · ETF 수급 · 데일리 브리핑</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -580,6 +580,159 @@ def flow_indicators(df: pd.DataFrame) -> tuple:
     }
     return summary, out
 
+# ============================================================
+# 2-2. 데일리 브리핑 — 순수 계산 함수 (Streamlit 없이 단위 테스트 가능)
+# ============================================================
+def daily_index_rows(prices: pd.DataFrame) -> pd.DataFrame:
+    """지수/매크로 종가표 -> 마지막 가격, 전일 대비 변화율.
+    FRED 금리처럼 수준(레벨) 자체가 의미 있는 시리즈도 같은 방식으로
+    마지막 값과 전일 대비 변화(bp 단위는 호출 측에서 표시)를 낸다."""
+    rows = []
+    if prices is None or prices.empty:
+        return pd.DataFrame(columns=["자산", "현재값", "전일 대비(%)"])
+    for col in prices.columns:
+        s = pd.Series(prices[col]).dropna()
+        if len(s) < 2:
+            continue
+        last, prev = float(s.iloc[-1]), float(s.iloc[-2])
+        rows.append({"자산": col, "현재값": last,
+                     "전일 대비(%)": (last / prev - 1) * 100 if prev != 0 else np.nan,
+                     "기준일": s.index[-1].strftime("%Y-%m-%d")})
+    return pd.DataFrame(rows)
+
+def daily_pick_metrics(close: pd.Series, flow_summary: dict,
+                       info_row: dict | None = None) -> dict:
+    """종목 종가 시리즈 + 수급 요약 + 스크리너 행 -> 추천 점수용 지표 dict.
+    반환값이 부족하면(관측일 < 65일) None을 돌려 추천에서 제외한다."""
+    s = pd.Series(close).dropna() if close is not None else pd.Series(dtype=float)
+    if len(s) < 65:
+        return None
+    flow = flow_summary or {}
+    def _ret(days):
+        if len(s) <= days:
+            return np.nan
+        return float(s.iloc[-1] / s.iloc[-days - 1] - 1)
+    ma20 = float(s.tail(20).mean()); ma60 = float(s.tail(60).mean())
+    last = float(s.iloc[-1])
+    vol60 = float(s.pct_change().tail(60).std() * np.sqrt(252)) if len(s) >= 61 else np.nan
+    info_row = info_row or {}
+    return {
+        "1개월 수익률(%)": _ret(21) * 100,
+        "3개월 수익률(%)": _ret(63) * 100,
+        "MA20 위": bool(last > ma20),
+        "MA60 위": bool(last > ma60),
+        "60일 변동성(%)": vol60 * 100 if not np.isnan(vol60) else np.nan,
+        "CMF20": float(flow.get("CMF20", np.nan)) if flow.get("CMF20") is not None else np.nan,
+        "MFI14": float(flow.get("MFI14", np.nan)) if flow.get("MFI14") is not None else np.nan,
+        "RVOL": float(flow.get("RVOL", np.nan)) if flow.get("RVOL") is not None else np.nan,
+        "OBV 상승": bool(flow.get("OBV_20일변화(평균거래량배)", np.nan) not in (None, np.nan)
+                        and flow.get("OBV_20일변화(평균거래량배)") > 0),
+        "Fwd PER": float(info_row.get("forwardPE", np.nan)) if info_row.get("forwardPE") is not None else np.nan,
+        "ROE(%)": float(info_row.get("returnOnEquity", np.nan)) if info_row.get("returnOnEquity") is not None else np.nan,
+        "배당수익률(%)": float(info_row.get("dividendYield", np.nan)) if info_row.get("dividendYield") is not None else np.nan,
+    }
+
+def daily_pick_score(m: dict, regime_score) -> tuple:
+    """데일리 추천 점수 0~100 + 근거/주의 문장. 규칙 기반, 임의 선정 없음.
+
+    - 모멘텀 30점: 1개월 수익률(15) + 3개월 수익률(10) + 이평 위(5)
+    - 수급 30점: CMF 양수(15) + MFI 적정 구간(10) + 거래량 급증·OBV(5)
+    - 밸류에이션 20점: Fwd PER 적정(10) + ROE(10)
+    - 레짐 적합 20점: Risk-Off(<45)면 저변동성·배당 우대, Risk-On(>=55)면
+      모멘텀 우대, 중립이면 절반. 레짐이 없으면 중립 10점.
+    근거·주의 문장은 점수에 실제로 기여한 항목에서만 만든다.
+    """
+    if not m:
+        return 0.0, [], ["데이터 부족"]
+    reasons, cautions = [], []
+    score = 0.0
+    r1 = m.get("1개월 수익률(%)", np.nan)
+    if not np.isnan(r1):
+        score += float(np.clip((r1 + 10) / 25, 0, 1)) * 15
+        if r1 >= 5:
+            reasons.append(f"1개월 +{r1:.1f}% 상승 모멘텀")
+        elif r1 <= -5:
+            cautions.append(f"1개월 {r1:.1f}% 하락 중")
+    r3 = m.get("3개월 수익률(%)", np.nan)
+    if not np.isnan(r3):
+        score += float(np.clip((r3 + 20) / 50, 0, 1)) * 10
+        if r3 >= 10:
+            reasons.append(f"3개월 +{r3:.1f}% 추세 유지")
+    if m.get("MA20 위"):
+        score += 3; reasons.append("20일 이평 위")
+    if m.get("MA60 위"):
+        score += 2; reasons.append("60일 이평 위")
+    cmf = m.get("CMF20", np.nan)
+    if not np.isnan(cmf):
+        if cmf > 0.1:
+            score += 15; reasons.append(f"자금 유입 우세(CMF +{cmf:.2f})")
+        elif cmf > 0:
+            score += 10; reasons.append("자금 소폭 유입(CMF 양수)")
+        elif cmf < -0.1:
+            cautions.append(f"자금 유출 우세(CMF {cmf:.2f})")
+    mfi = m.get("MFI14", np.nan)
+    if not np.isnan(mfi):
+        if 40 <= mfi <= 70:
+            score += 10; reasons.append(f"수급 과열 아님(MFI {mfi:.0f})")
+        elif mfi > 80:
+            cautions.append(f"단기 과열 주의(MFI {mfi:.0f})")
+        elif mfi < 20:
+            cautions.append(f"단기 과매도 구간(MFI {mfi:.0f})")
+        else:
+            score += 5
+    rvol = m.get("RVOL", np.nan)
+    if not np.isnan(rvol) and rvol > 1.5:
+        score += 3; reasons.append(f"거래량 급증({rvol:.1f}배)")
+    elif not np.isnan(rvol) and rvol > 1.0:
+        score += 2
+    if m.get("OBV 상승"):
+        score += 2; reasons.append("OBV 상승(거래량 동반 매수)")
+    pe = m.get("Fwd PER", np.nan)
+    if not np.isnan(pe):
+        if 5 <= pe <= 25:
+            score += 10; reasons.append(f"밸류에이션 적정(Fwd PER {pe:.1f})")
+        elif 25 < pe <= 40:
+            score += 5
+        elif pe > 60:
+            cautions.append(f"고밸류에이션 주의(Fwd PER {pe:.1f})")
+    roe = m.get("ROE(%)", np.nan)
+    if not np.isnan(roe):
+        if roe >= 15:
+            score += 10; reasons.append(f"높은 자기자본이익률(ROE {roe:.0f}%)")
+        elif roe >= 5:
+            score += 5
+        elif roe < 0:
+            cautions.append("적자(ROE 음수)")
+    vol = m.get("60일 변동성(%)", np.nan)
+    if regime_score is None:
+        score += 10
+    elif regime_score < 45:  # Risk-Off: 저변동성·배당 우대
+        if not np.isnan(vol) and vol < 30:
+            score += 15; reasons.append(f"방어 국면에 맞는 낮은 변동성({vol:.0f}%)")
+        elif not np.isnan(vol) and vol > 60:
+            cautions.append(f"방어 국면인데 변동성 높음({vol:.0f}%)")
+        else:
+            score += 10
+        div = m.get("배당수익률(%)", np.nan)
+        if not np.isnan(div) and div >= 1.0:
+            score += 5; reasons.append(f"배당 {div:.1f}%")
+    elif regime_score >= 55:  # Risk-On: 모멘텀 우대
+        if not np.isnan(r3) and r3 >= 10:
+            score += 15
+        elif not np.isnan(r3) and r3 >= 0:
+            score += 10
+        else:
+            score += 5
+        if not np.isnan(vol) and vol > 60:
+            cautions.append(f"변동성 높음({vol:.0f}%) — Risk-On 국면에서도 급락 주의")
+        else:
+            score += 5
+    else:
+        score += 10
+        if not np.isnan(vol) and vol < 30:
+            score += 5
+    return float(np.clip(score, 0, 100)), reasons, cautions
+
 def dividend_yield_pct(info: dict):
     """배당수익률을 % 단위로. 결측이면 NaN.
 
@@ -897,12 +1050,159 @@ MACRO_PRESETS = {
 }
 
 
+# 데일리 브리핑 유니버스: 미국·한국 대형주 각 12개. 100종목 스크리너를
+# 매일 돌리면 느려지므로, 데일리는 검증 가능한 규칙으로 이 24종목만 본다.
+DAILY_UNIVERSE_US = ["NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
+                     "AVGO", "TSM", "JPM", "LLY", "XOM", "COST"]
+DAILY_UNIVERSE_KR = ["삼성전자", "SK하이닉스", "현대차", "기아", "NAVER", "카카오",
+                     "LG에너지솔루션", "삼성바이오로직스", "셀트리온", "KB금융",
+                     "한화에어로스페이스", "HD현대중공업"]
+# 데일리 지수: (화면 라벨, fetch_data용 이름). FRED 금리는 MACRO_DICT 키를 쓴다.
+DAILY_INDEX = [
+    ("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11"), ("S&P500", "^GSPC"),
+    ("나스닥", "^IXIC"), ("다우", "^DJI"), ("VIX", "VIX (공포지수)"),
+    ("달러인덱스", "달러 인덱스 (DXY)"), ("원/달러", "원/달러 환율"),
+    ("WTI", "WTI 원유"), ("금", "금 (Gold)"),
+    ("미국 10년물", "미국 10년물 국채금리"),
+]
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_daily_briefing():
+    """데일리 브리핑용 데이터를 한 번에 조회(1시간 캐시).
+    반환: {"fetched_at", "index_rows", "regime_score", "regime_label",
+           "regime_top", "picks_us", "picks_kr", "movers_up", "movers_down",
+           "failed", "asof"} — 실패한 항목은 failed에 모아 화면에 알린다.
+    지수·레짐·종목 가격을 병렬로 받고, 수급·info도 병렬로 받는다.
+    탭을 열 때마다 새로 조회하지 않고 캐시를 재사용한다."""
+    fetched_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    out = {"fetched_at": fetched_at, "index_rows": pd.DataFrame(),
+           "regime_score": None, "regime_label": "판단 불가", "regime_top": [],
+           "picks_us": pd.DataFrame(), "picks_kr": pd.DataFrame(),
+           "movers_up": pd.DataFrame(), "movers_down": pd.DataFrame(),
+           "failed": [], "asof": "—"}
+    if yf is None:
+        out["failed"].append("yfinance 미설치")
+        return out
+    # 1) 지수 한눈에 (최근 30일)
+    try:
+        idx_names = [n for _, n in DAILY_INDEX]
+        idx_df = fetch_multi(idx_names, pd.Timestamp.now() - pd.Timedelta(days=30))
+        if not idx_df.empty:
+            rows = daily_index_rows(idx_df)
+            label_map = {n: lab for lab, n in DAILY_INDEX}
+            rows["자산"] = rows["자산"].map(label_map).fillna(rows["자산"])
+            out["index_rows"] = rows
+            out["asof"] = str(idx_df.index[-1].date())
+    except Exception:
+        out["failed"].append("지수 조회 실패")
+    # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (730일)
+    try:
+        regime_start = pd.Timestamp.now() - pd.Timedelta(days=730)
+        fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 (Copper)"]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(fetch_data, mk, regime_start): mk for mk in fetch_keys}
+            series_by_key = {}
+            for fut in as_completed(futs):
+                try:
+                    d = fut.result()
+                except Exception:
+                    d = None
+                if d is not None and not d.empty:
+                    series_by_key[futs[fut]] = d["Close"]
+        factor_series = {}
+        for label, macro_key, sign, weight in REGIME_FACTORS:
+            if macro_key == "구리/금":
+                continue
+            if macro_key in series_by_key:
+                factor_series[label] = (series_by_key[macro_key], sign, weight)
+        copper, gold = series_by_key.get("구리 (Copper)"), series_by_key.get("금 (Gold)")
+        if copper is not None and gold is not None:
+            ratio = (copper / gold).dropna()
+            if len(ratio) >= 20:
+                factor_series["구리/금 비율"] = (ratio, +1, 0.9)
+        score, detail = compute_regime_score(factor_series)
+        out["regime_score"] = score
+        out["regime_label"] = regime_label(score)
+        if detail is not None and not detail.empty:
+            top = detail.reindex(detail["기여도"].abs().sort_values(ascending=False).index).head(3)
+            out["regime_top"] = [(r["지표"], round(float(r["기여도"]), 2), round(float(r["z-score"]), 2))
+                                 for _, r in top.iterrows()]
+    except Exception:
+        out["failed"].append("레짐 계산 실패")
+    # 3) 추천 종목: 가격(120일) + 수급 + info 병렬 조회
+    universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    try:
+        start120 = pd.Timestamp.now() - pd.Timedelta(days=120)
+        prices = fetch_multi(universe, start120)
+
+        def _flow_and_info(name):
+            try:
+                df = fetch_data(name, start120)
+                summ, _ = flow_indicators(df) if df is not None else ({}, pd.DataFrame())
+            except Exception:
+                summ = {}
+            try:
+                info = yf.Ticker(get_yf_ticker(name)).info or {}
+                row = screener_row_from_info(name, info)
+            except Exception:
+                row = None
+            return name, summ, row
+
+        flow_by, info_by = {}, {}
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(_flow_and_info, n): n for n in universe}
+            for fut in as_completed(futs):
+                try:
+                    n, summ, row = fut.result()
+                except Exception:
+                    continue
+                flow_by[n] = summ
+                info_by[n] = row
+        picks = []
+        for name in universe:
+            if name not in prices.columns:
+                out["failed"].append(f"{name} 가격 조회 실패")
+                continue
+            metrics = daily_pick_metrics(prices[name], flow_by.get(name, {}),
+                                         info_by.get(name))
+            if metrics is None:
+                out["failed"].append(f"{name} 데이터 부족(65일 미만)")
+                continue
+            score, reasons, cautions = daily_pick_score(metrics, out["regime_score"])
+            picks.append({
+                "종목": name, "시장": "미국" if name in DAILY_UNIVERSE_US else "한국",
+                "데일리 점수": round(score, 1),
+                "1개월(%)": round(metrics["1개월 수익률(%)"], 1) if not np.isnan(metrics["1개월 수익률(%)"]) else np.nan,
+                "3개월(%)": round(metrics["3개월 수익률(%)"], 1) if not np.isnan(metrics["3개월 수익률(%)"]) else np.nan,
+                "MFI": round(metrics["MFI14"], 0) if not np.isnan(metrics["MFI14"]) else np.nan,
+                "CMF": round(metrics["CMF20"], 2) if not np.isnan(metrics["CMF20"]) else np.nan,
+                "RVOL": round(metrics["RVOL"], 1) if not np.isnan(metrics["RVOL"]) else np.nan,
+                "Fwd PER": round(metrics["Fwd PER"], 1) if not np.isnan(metrics["Fwd PER"]) else np.nan,
+                "ROE(%)": round(metrics["ROE(%)"], 0) if not np.isnan(metrics["ROE(%)"]) else np.nan,
+                "근거": " · ".join(reasons) if reasons else "—",
+                "주의": " · ".join(cautions) if cautions else "—",
+            })
+        picks_df = pd.DataFrame(picks)
+        if not picks_df.empty:
+            picks_df = picks_df.sort_values("데일리 점수", ascending=False).reset_index(drop=True)
+            out["picks_us"] = picks_df[picks_df["시장"] == "미국"].head(4).reset_index(drop=True)
+            out["picks_kr"] = picks_df[picks_df["시장"] == "한국"].head(4).reset_index(drop=True)
+            # 4) 급등/급락: 같은 유니버스 전일 대비
+            chg = daily_index_rows(prices)
+            chg = chg.rename(columns={"자산": "종목", "전일 대비(%)": "전일 대비(%)"})
+            chg = chg.sort_values("전일 대비(%)", ascending=False)
+            out["movers_up"] = chg.head(3).reset_index(drop=True)
+            out["movers_down"] = chg.tail(3).iloc[::-1].reset_index(drop=True)
+    except Exception:
+        out["failed"].append("추천 종목 조회 실패")
+    return out
+
 # ============================================================
 # 3. 탭 구성
 # ============================================================
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
     "기술적 분석", "글로벌 비교", "섹터 밸류에이션", "포트폴리오",
-    "배당 트래커", "퀀트 스크리너", "파생 관제", "ETF 왝더독",
+    "배당 트래커", "퀀트 스크리너", "파생 관제", "ETF 왝더독", "📅 데일리",
 ])
 
 # ---------------- [탭 1] 기술적 분석 ----------------
@@ -1968,6 +2268,92 @@ with tab8:
                                           textfont=dict(size=10))
                     fig_pie.update_layout(showlegend=True, margin=dict(t=30, b=70, l=10, r=10))
                     st.plotly_chart(style_fig(fig_pie, height=400), width="stretch")
+
+# ---------------- [탭 9] 데일리 브리핑 ----------------
+with tab9:
+    st.markdown("### 📅 데일리 브리핑 — 오늘 시장과 추천 종목 한눈에")
+    st.markdown('<p class="section-note">버튼을 눌러야 조회가 시작됩니다. 결과는 1시간 캐시돼 '
+                '다시 열 때는 바로 뜹니다. 추천은 규칙 기반 점수(모멘텀·수급·밸류에이션·레짐 적합)이며, '
+                '투자 권유가 아닙니다.</p>', unsafe_allow_html=True)
+    if st.button("데일리 불러오기", type="primary", key="t9_run"):
+        st.session_state["daily_run"] = True
+    if not st.session_state.get("daily_run"):
+        st.info("오늘 시장 지수, 매크로 레짐 한 줄 요약, 규칙 기반 추천 종목(미국·한국 각 상위 4개), "
+                "급등·급락 종목을 한 화면에 모읍니다. '데일리 불러오기'를 눌러 주세요.")
+    else:
+        with st.spinner("데일리 자료 조회 중... (지수·레짐·추천 종목 병렬 조회)"):
+            brief = fetch_daily_briefing()
+        st.caption(f"기준 시각 {brief['fetched_at']} (한국 시간) · 데이터 기준일 {brief['asof']} · "
+                   "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
+        # 1) 오늘 시장 한눈에
+        st.markdown("#### 오늘 시장 한눈에")
+        if brief["index_rows"].empty:
+            st.warning("지수 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        else:
+            items = []
+            for _, r in brief["index_rows"].iterrows():
+                chg = r["전일 대비(%)"]
+                delta = "—" if np.isnan(chg) else f"{chg:+.2f}%"
+                val = f"{r['현재값']:,.2f}"
+                items.append((r["자산"], val, delta))
+            metric_row(items, per_row=3)
+        # 2) 오늘의 레짐 한 줄 요약 (탭2와 같은 계산 재사용)
+        st.markdown("#### 오늘의 레짐 한 줄 요약")
+        rs = brief["regime_score"]
+        if rs is None:
+            st.warning("레짐 점수를 계산하지 못했습니다.")
+        else:
+            top_txt = ""
+            if brief["regime_top"]:
+                top_txt = " · ".join(f"{lab}(기여 {c:+.2f}, z {z:+.2f})"
+                                     for lab, c, z in brief["regime_top"])
+            st.markdown(
+                f'<div class="insight">오늘 매크로 레짐 점수는 <b>{rs:.1f}점 — {brief["regime_label"]}</b>입니다. '
+                f'50이 중립, 높을수록 Risk-On, 낮을수록 Risk-Off입니다.'
+                + (f'<br>가장 크게 작용한 요인: {top_txt}' if top_txt else '')
+                + '<br>자세한 팩터별 기여도와 히스토리는 글로벌 비교 탭에서 확인하세요.</div>',
+                unsafe_allow_html=True)
+        # 3) 추천 종목
+        st.markdown("#### 오늘의 추천 종목 — 규칙 기반 점수")
+        st.markdown('<p class="section-note">점수 = 모멘텀(30) + 수급(30) + 밸류에이션(20) + 레짐 적합(20). '
+                    'Risk-Off 국면이면 저변동성·배당에, Risk-On 국면이면 모멘텀에 가점을 줍니다. '
+                    '각 종목의 근거·주의를 함께 확인하세요. 추천은 투자 자문이 아닙니다.</p>',
+                    unsafe_allow_html=True)
+        show_cols = ["종목", "데일리 점수", "1개월(%)", "3개월(%)", "MFI", "CMF",
+                     "RVOL", "Fwd PER", "ROE(%)", "근거", "주의"]
+        for market, dfp in [("🇺🇸 미국", brief["picks_us"]), ("🇰🇷 한국", brief["picks_kr"])]:
+            st.markdown(f"##### {market} 상위 4개")
+            if dfp is None or dfp.empty:
+                st.info("추천 종목을 계산하지 못했습니다. 조회 실패 목록을 확인해 주세요.")
+            else:
+                st.dataframe(dfp[show_cols], width="stretch", hide_index=True)
+        # 4) 오늘의 급등·급락 (같은 유니버스)
+        st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 24종목 기준)")
+        mc1, mc2 = st.columns(2)
+        with mc1:
+            st.markdown("##### 🔺 급등 Top 3")
+            if brief["movers_up"] is None or brief["movers_up"].empty:
+                st.caption("데이터 없음")
+            else:
+                st.dataframe(brief["movers_up"][["종목", "현재값", "전일 대비(%)"]].round(2),
+                             width="stretch", hide_index=True)
+        with mc2:
+            st.markdown("##### 🔻 급락 Top 3")
+            if brief["movers_down"] is None or brief["movers_down"].empty:
+                st.caption("데이터 없음")
+            else:
+                st.dataframe(brief["movers_down"][["종목", "현재값", "전일 대비(%)"]].round(2),
+                             width="stretch", hide_index=True)
+        if brief["failed"]:
+            with st.expander(f"조회 실패 {len(brief['failed'])}건 (추천에서 제외됨)"):
+                st.write(", ".join(brief["failed"]))
+                st.caption("해외 서버에서 Yahoo 조회가 간헐적으로 막힐 수 있습니다. "
+                           "실패가 많으면 잠시 후 다시 실행해 주세요.")
+        download_csv(pd.concat([brief["picks_us"], brief["picks_kr"]], ignore_index=True)
+                     if not (brief["picks_us"] is None or brief["picks_us"].empty
+                             or brief["picks_kr"] is None or brief["picks_kr"].empty)
+                     else pd.DataFrame(),
+                     "📥 데일리 추천 종목 CSV", "daily_picks.csv")
 
 st.markdown("---")
 st.caption("본 대시보드는 투자 자문이 아닙니다. 데이터 지연·오류가 있을 수 있으며, 탭 7의 투자자별 포지션 영역은 시뮬레이션이며, 수급 지표는 가격·거래량 기반 프록시입니다. 최종 투자 판단과 책임은 투자자 본인에게 있습니다.")
