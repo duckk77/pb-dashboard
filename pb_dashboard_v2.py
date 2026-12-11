@@ -1091,6 +1091,19 @@ def dividend_yield_pct(info: dict):
         return float(v) if abs(v) > 0.5 else float(v) * 100
     return np.nan
 
+def _cross_check_fwd_per(ttm_per, fwd_per):
+    """Fwd PER과 TTM PER 교차 검증. 둘 다 있으면 Fwd가 TTM의 1/3
+    미만이면 Yahoo 오값으로 보고 결측으로 둔다(삼성전자 Fwd 2.32 vs
+    TTM 25.88 사례). TTM이 없으면 검증 불가라 Fwd를 그대로 둔다."""
+    try:
+        t = float(ttm_per) if ttm_per is not None else np.nan
+        f = float(fwd_per) if fwd_per is not None else np.nan
+    except (TypeError, ValueError):
+        return fwd_per
+    if np.isnan(t) or np.isnan(f):
+        return fwd_per
+    return np.nan if f < t * 0.35 else fwd_per
+
 def _checked_dividend_yield_pct(info: dict):
     """배당수익률(%) 항목 간 교차 검증. Yahoo 보고값만으로는 삼성전자
     배당 9.85%(실제 약 0.8%) 같은 오값을 걸러낼 수 없다.
@@ -1098,13 +1111,12 @@ def _checked_dividend_yield_pct(info: dict):
     dividendRate(연간 주당 배당, Yahoo 명세상 연간)와 주가
     (regularMarketPrice/previousClose/currentPrice)가 있으면 내재
     수익률(dividendRate/주가)을 계산해 보고값과 비교한다. 2배 넘게
-    어긋나면 내재값이 0~15% 범위일 때 내재값을 쓴다.
+    어긋나면 내재값이 0~15% 범위일 때 내재값을 쓴다. 보고값 자체가
+    없으면 내재값으로 복원한다(0~15% 범위일 때만).
     교차 검증이 안 되면 이 탭의 대형주 유니버스 기준 8% 초과는
     결측으로 둔다(빈칸이 틀린 값보다 낫다). 결측이면 NaN.
     """
     reported = dividend_yield_pct(info)
-    if np.isnan(reported):
-        return np.nan
     price = None
     for k in ("regularMarketPrice", "previousClose", "currentPrice"):
         v = info.get(k)
@@ -1112,10 +1124,15 @@ def _checked_dividend_yield_pct(info: dict):
             price = float(v)
             break
     dr = info.get("dividendRate")
+    implied = np.nan
     if isinstance(dr, (int, float)) and not np.isnan(dr) and dr > 0 and price:
         implied = float(dr) / price * 100
-        if 0 <= implied <= 15 and (reported > implied * 2 or reported < implied / 2):
-            return implied
+        if not (0 <= implied <= 15):
+            implied = np.nan
+    if np.isnan(reported):
+        return implied
+    if not np.isnan(implied) and (reported > implied * 2 or reported < implied / 2):
+        return implied
     return reported if reported <= 8.0 else np.nan
 
 def screener_row_from_info(name: str, info: dict):
@@ -1205,9 +1222,7 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
             return v
         return v if lo <= v <= cap else np.nan
     ttm_per = _sane(_num("trailingPE"), 0.5, 500)
-    fwd_per = _sane(_num("forwardPE"), 0.5, 500)
-    if not (np.isnan(ttm_per) or np.isnan(fwd_per)) and fwd_per < ttm_per * 0.35:
-        fwd_per = np.nan  # Fwd가 TTM의 1/3 미만이면 Yahoo 오값
+    fwd_per = _cross_check_fwd_per(ttm_per, _sane(_num("forwardPE"), 0.5, 500))
     rev_growth = _pct_field("revenueGrowth")
     if not np.isnan(rev_growth) and rev_growth > 100:
         rev_growth = np.nan  # 대형주 매출성장률 100% 초과는 비현실적
@@ -1453,6 +1468,12 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                         row[k] = v; filled = True
                 if filled:
                     row["데이터 출처"] = "Yahoo info+재무제표"
+                # 재무제표 보완 뒤 다시 교차 검증: info에 TTM PER이 없어
+                # Fwd 검증을 못 한 채로 남았을 수 있다. 라이브에서 삼성전자
+                # Fwd 2.32가 그대로 나온 사례 — TTM이 재무제표에서 25.88로
+                # 채워진 뒤에야 비교가 가능하다.
+                row["Fwd PER"] = _cross_check_fwd_per(row.get("PER(TTM)"),
+                                                       row.get("Fwd PER"))
         except Exception:
             pass
     return row
