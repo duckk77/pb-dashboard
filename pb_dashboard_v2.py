@@ -229,7 +229,22 @@ def _get_krx_df():
     """KRX 상장 목록(1시간 캐시). 한글 종목명이 나올 때만 처음 불러온다."""
     return load_krx_data()
 
+# 한국 대형주 종목코드(하드코드 폴백): KRX 상장 목록(FDR StockListing) 조회가
+# 해외 서버에서 막히면 한글 종목명을 야후 티커로 바꿀 수 없어 조회가 전멸한다.
+# 데일리·스크리너에서 쓰는 주요 종목은 코드가 고정돼 있어 목록 없이도 조회된다.
+KR_CODE_MAP = {
+    "삼성전자": "005930.KS", "SK하이닉스": "000660.KS", "현대차": "005380.KS",
+    "기아": "000270.KS", "NAVER": "035420.KS", "카카오": "035720.KS",
+    "LG에너지솔루션": "373220.KS", "삼성바이오로직스": "207940.KS",
+    "셀트리온": "068270.KS", "KB금융": "105560.KS",
+    "한화에어로스페이스": "012450.KS", "HD현대중공업": "329180.KS",
+    "POSCO홀딩스": "005490.KS", "삼성전기": "009150.KS", "LG화학": "051910.KS",
+    "S-Oil": "010950.KS", "삼성생명": "032830.KS",
+}
+
 def get_yf_ticker(name_or_ticker: str) -> str:
+    if str(name_or_ticker) in KR_CODE_MAP:
+        return KR_CODE_MAP[str(name_or_ticker)]
     if needs_krx_lookup(name_or_ticker):
         krx_df = _get_krx_df()
         if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
@@ -253,10 +268,21 @@ def fetch_data(name_or_ticker: str, start_date):
             krx_df = _get_krx_df()
             if not krx_df.empty and name_or_ticker in krx_df["Name"].values:
                 krx_symbol = krx_df[krx_df["Name"] == name_or_ticker]["Code"].values[0]
-        if krx_symbol is not None:
-            if fdr is None:
-                return None
-            df = fdr.DataReader(krx_symbol, start_date)
+        if krx_symbol is not None or needs_krx_lookup(name_or_ticker):
+            # 한국 종목은 야후(.KS/.KQ)를 먼저 시도한다. 예전에는 KRX 종목을
+            # FDR DataReader로만 받아 Streamlit Cloud 해외 IP에서 막히면
+            # 데일리 한국 종목 12개가 전원 조회 실패했다. 야후가 비면 FDR로 폴백.
+            try:
+                if yf is not None:
+                    df = yf.download(get_yf_ticker(name_or_ticker), start=start_date,
+                                     progress=False, auto_adjust=False)
+            except Exception:
+                df = None
+            if (df is None or df.empty) and krx_symbol is not None and fdr is not None:
+                try:
+                    df = fdr.DataReader(krx_symbol, start_date)
+                except Exception:
+                    df = None
         elif name_or_ticker in MACRO_DICT:
             info = MACRO_DICT[name_or_ticker]
             if info["source"] == "fdr":
@@ -733,6 +759,25 @@ def daily_pick_score(m: dict, regime_score) -> tuple:
             score += 5
     return float(np.clip(score, 0, 100)), reasons, cautions
 
+def daily_movers(chg: pd.DataFrame) -> tuple:
+    """전일 대비 변화율 표(내림차순 정렬) -> (급등 Top 3, 급락 Top 3).
+    급등은 양수인 종목만, 급락은 음수인 종목만 포함한다. 예전에는 정렬 상위 3개를
+    그대로 '급등'으로 보여 마이너스 종목(META -0.28% 등)이 급등 목록에 들어갔다.
+    해당 방향 종목이 없으면 빈 표를 돌려 화면에 '없음'으로 표시한다."""
+    if chg is None or chg.empty or "전일 대비(%)" not in chg.columns:
+        return pd.DataFrame(), pd.DataFrame()
+    up = chg[chg["전일 대비(%)"] > 0].head(3).reset_index(drop=True)
+    down = chg[chg["전일 대비(%)"] < 0].tail(3).iloc[::-1].reset_index(drop=True)
+    return up, down
+
+def daily_top_picks(picks_df: pd.DataFrame, market: str, n: int = 5) -> pd.DataFrame:
+    """추천 표에서 한 시장의 상위 n개만 뽑는다 (점수 내림차순)."""
+    if picks_df is None or picks_df.empty:
+        return pd.DataFrame()
+    out = picks_df[picks_df["시장"] == market].sort_values(
+        "데일리 점수", ascending=False).head(n).reset_index(drop=True)
+    return out
+
 def dividend_yield_pct(info: dict):
     """배당수익률을 % 단위로. 결측이면 NaN.
 
@@ -1050,13 +1095,16 @@ MACRO_PRESETS = {
 }
 
 
-# 데일리 브리핑 유니버스: 미국·한국 대형주 각 12개. 100종목 스크리너를
-# 매일 돌리면 느려지므로, 데일리는 검증 가능한 규칙으로 이 24종목만 본다.
+# 데일리 브리핑 유니버스: 미국·한국 대형주 각 15개(총 30종목). 추천은 시장별
+# 상위 5개씩 총 10종목. 100종목 스크리너를 매일 돌리면 느려지므로, 데일리는
+# 검증 가능한 규칙으로 이 30종목만 본다.
 DAILY_UNIVERSE_US = ["NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
-                     "AVGO", "TSM", "JPM", "LLY", "XOM", "COST"]
+                     "AVGO", "TSM", "JPM", "LLY", "XOM", "COST",
+                     "WMT", "MA", "V"]
 DAILY_UNIVERSE_KR = ["삼성전자", "SK하이닉스", "현대차", "기아", "NAVER", "카카오",
                      "LG에너지솔루션", "삼성바이오로직스", "셀트리온", "KB금융",
-                     "한화에어로스페이스", "HD현대중공업"]
+                     "한화에어로스페이스", "HD현대중공업",
+                     "POSCO홀딩스", "삼성전기", "LG화학"]
 # 데일리 지수: (화면 라벨, fetch_data용 이름). FRED 금리는 MACRO_DICT 키를 쓴다.
 DAILY_INDEX = [
     ("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11"), ("S&P500", "^GSPC"),
@@ -1065,6 +1113,46 @@ DAILY_INDEX = [
     ("WTI", "WTI 원유"), ("금", "금 (Gold)"),
     ("미국 10년물", "미국 10년물 국채금리"),
 ]
+
+def _daily_close_frame(names, start_date):
+    """데일리 전용 종가표: fetch_multi와 달리 ffill을 하지 않는다.
+    거래일 달력이 다른 자산(한국 Dec 11 vs 미국 Dec 10)을 outer join 뒤 ffill하면
+    미국 지수의 마지막 행이 전일 값으로 채워져 전일 대비 변화율이 +0.00%로 나왔다.
+    ffill 없이 합치면 daily_index_rows가 종목별 dropna로 각자의 실제 최근 2거래일을
+    비교한다. 조회 실패 자산은 열 자체가 없어 실패 목록에 잡힌다."""
+    names = list(dict.fromkeys(names))
+    fetched = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(fetch_data, a, start_date): a for a in names}
+        for fut in as_completed(futs):
+            try:
+                d = fut.result()
+            except Exception:
+                d = None
+            if d is not None and not d.empty and "Close" in d.columns:
+                fetched[futs[fut]] = d["Close"]
+    out = pd.DataFrame()
+    for a in names:
+        if a in fetched:
+            s = fetched[a].rename(a)
+            out = s.to_frame() if out.empty else out.join(s, how="outer")
+    return out.sort_index() if not out.empty else out
+
+def _daily_price_retry(name, start_date):
+    """데일리 가격 재시도 1회: fetch_data 캐시/FDR 경로를 우회해 야후에서 직접 받는다.
+    야후 간헐적 차단으로 1차 조회가 실패한 종목이 있으면 다시 한 번 시도한다."""
+    try:
+        if yf is None:
+            return None
+        df = yf.download(get_yf_ticker(name), start=start_date, progress=False,
+                         auto_adjust=False)
+        if df is None or df.empty or "Close" not in df.columns:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        return df["Close"].rename(name)
+    except Exception:
+        return None
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_daily_briefing():
@@ -1083,10 +1171,10 @@ def fetch_daily_briefing():
     if yf is None:
         out["failed"].append("yfinance 미설치")
         return out
-    # 1) 지수 한눈에 (최근 30일)
+    # 1) 지수 한눈에 (최근 30일) — ffill 없는 종가표로 전일 대비를 정확히 계산
     try:
         idx_names = [n for _, n in DAILY_INDEX]
-        idx_df = fetch_multi(idx_names, pd.Timestamp.now() - pd.Timedelta(days=30))
+        idx_df = _daily_close_frame(idx_names, pd.Timestamp.now() - pd.Timedelta(days=30))
         if not idx_df.empty:
             rows = daily_index_rows(idx_df)
             label_map = {n: lab for lab, n in DAILY_INDEX}
@@ -1133,7 +1221,20 @@ def fetch_daily_briefing():
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
     try:
         start120 = pd.Timestamp.now() - pd.Timedelta(days=120)
-        prices = fetch_multi(universe, start120)
+        prices = _daily_close_frame(universe, start120)
+        # 1차 조회에서 빠진 종목은 야후 직접 경로로 1회 재시도한다.
+        missing = [n for n in universe if n not in prices.columns]
+        if missing:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futs = {ex.submit(_daily_price_retry, n, start120): n for n in missing}
+                for fut in as_completed(futs):
+                    try:
+                        s = fut.result()
+                    except Exception:
+                        s = None
+                    if s is not None and not s.empty:
+                        prices = prices.join(s, how="outer") if not prices.empty else s.to_frame()
+            prices = prices.sort_index()
 
         def _flow_and_info(name):
             try:
@@ -1185,14 +1286,15 @@ def fetch_daily_briefing():
         picks_df = pd.DataFrame(picks)
         if not picks_df.empty:
             picks_df = picks_df.sort_values("데일리 점수", ascending=False).reset_index(drop=True)
-            out["picks_us"] = picks_df[picks_df["시장"] == "미국"].head(4).reset_index(drop=True)
-            out["picks_kr"] = picks_df[picks_df["시장"] == "한국"].head(4).reset_index(drop=True)
-            # 4) 급등/급락: 같은 유니버스 전일 대비
+            # 추천 총 10종목: 시장별 상위 5개씩. 한 시장이 5개 미만이면 다른 시장으로
+            # 채우지 않고, 부족한 만큼을 화면에 그대로 알린다(가짜 채우기 금지).
+            out["picks_us"] = daily_top_picks(picks_df, "미국", 5)
+            out["picks_kr"] = daily_top_picks(picks_df, "한국", 5)
+            # 4) 급등/급락: 같은 유니버스 전일 대비 (양수만 급등, 음수만 급락)
             chg = daily_index_rows(prices)
             chg = chg.rename(columns={"자산": "종목", "전일 대비(%)": "전일 대비(%)"})
             chg = chg.sort_values("전일 대비(%)", ascending=False)
-            out["movers_up"] = chg.head(3).reset_index(drop=True)
-            out["movers_down"] = chg.tail(3).iloc[::-1].reset_index(drop=True)
+            out["movers_up"], out["movers_down"] = daily_movers(chg)
     except Exception:
         out["failed"].append("추천 종목 조회 실패")
     return out
@@ -2278,7 +2380,7 @@ with tab9:
     if st.button("데일리 불러오기", type="primary", key="t9_run"):
         st.session_state["daily_run"] = True
     if not st.session_state.get("daily_run"):
-        st.info("오늘 시장 지수, 매크로 레짐 한 줄 요약, 규칙 기반 추천 종목(미국·한국 각 상위 4개), "
+        st.info("오늘 시장 지수, 매크로 레짐 한 줄 요약, 규칙 기반 추천 종목(미국·한국 각 상위 5개, 총 10개), "
                 "급등·급락 종목을 한 화면에 모읍니다. '데일리 불러오기'를 눌러 주세요.")
     else:
         with st.spinner("데일리 자료 조회 중... (지수·레짐·추천 종목 병렬 조회)"):
@@ -2303,44 +2405,45 @@ with tab9:
         if rs is None:
             st.warning("레짐 점수를 계산하지 못했습니다.")
         else:
-            top_txt = ""
+            # 한 줄 div에 긴 문장을 넣으면 화면에서 잘려 보였다. 줄을 나눠 표시한다.
+            st.markdown(f"**오늘 매크로 레짐 점수는 {rs:.1f}점 — {brief['regime_label']}**입니다.")
+            st.markdown("50이 중립, 높을수록 Risk-On, 낮을수록 Risk-Off입니다.")
             if brief["regime_top"]:
                 top_txt = " · ".join(f"{lab}(기여 {c:+.2f}, z {z:+.2f})"
                                      for lab, c, z in brief["regime_top"])
-            st.markdown(
-                f'<div class="insight">오늘 매크로 레짐 점수는 <b>{rs:.1f}점 — {brief["regime_label"]}</b>입니다. '
-                f'50이 중립, 높을수록 Risk-On, 낮을수록 Risk-Off입니다.'
-                + (f'<br>가장 크게 작용한 요인: {top_txt}' if top_txt else '')
-                + '<br>자세한 팩터별 기여도와 히스토리는 글로벌 비교 탭에서 확인하세요.</div>',
-                unsafe_allow_html=True)
+                st.markdown(f"가장 크게 작용한 요인: {top_txt}")
+            st.caption("자세한 팩터별 기여도와 히스토리는 글로벌 비교 탭에서 확인하세요.")
         # 3) 추천 종목
         st.markdown("#### 오늘의 추천 종목 — 규칙 기반 점수")
-        st.markdown('<p class="section-note">점수 = 모멘텀(30) + 수급(30) + 밸류에이션(20) + 레짐 적합(20). '
-                    'Risk-Off 국면이면 저변동성·배당에, Risk-On 국면이면 모멘텀에 가점을 줍니다. '
-                    '각 종목의 근거·주의를 함께 확인하세요. 추천은 투자 자문이 아닙니다.</p>',
-                    unsafe_allow_html=True)
+        st.markdown("점수 = 모멘텀(30) + 수급(30) + 밸류에이션(20) + 레짐 적합(20).")
+        st.markdown("Risk-Off 국면이면 저변동성·배당에, Risk-On 국면이면 모멘텀에 가점을 줍니다.")
+        st.caption("각 종목의 근거·주의를 표 아래 목록에서도 확인하세요. 추천은 투자 자문이 아닙니다.")
         show_cols = ["종목", "데일리 점수", "1개월(%)", "3개월(%)", "MFI", "CMF",
-                     "RVOL", "Fwd PER", "ROE(%)", "근거", "주의"]
+                     "RVOL", "Fwd PER", "ROE(%)"]
         for market, dfp in [("🇺🇸 미국", brief["picks_us"]), ("🇰🇷 한국", brief["picks_kr"])]:
-            st.markdown(f"##### {market} 상위 4개")
+            st.markdown(f"##### {market} 상위 5개")
             if dfp is None or dfp.empty:
                 st.info("추천 종목을 계산하지 못했습니다. 조회 실패 목록을 확인해 주세요.")
             else:
                 st.dataframe(dfp[show_cols], width="stretch", hide_index=True)
+                # 근거·주의는 표 열로만 두면 가로로 밀려 안 보였다. 목록으로 따로 표시한다.
+                for _, r in dfp.iterrows():
+                    st.markdown(f"- **{r['종목']}** ({r['데일리 점수']}점): {r['근거']}"
+                                + (f"  \n  ⚠️ 주의: {r['주의']}" if r["주의"] != "—" else ""))
         # 4) 오늘의 급등·급락 (같은 유니버스)
-        st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 24종목 기준)")
+        st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 30종목 기준)")
         mc1, mc2 = st.columns(2)
         with mc1:
             st.markdown("##### 🔺 급등 Top 3")
             if brief["movers_up"] is None or brief["movers_up"].empty:
-                st.caption("데이터 없음")
+                st.caption("오늘 상승한 종목이 없습니다")
             else:
                 st.dataframe(brief["movers_up"][["종목", "현재값", "전일 대비(%)"]].round(2),
                              width="stretch", hide_index=True)
         with mc2:
             st.markdown("##### 🔻 급락 Top 3")
             if brief["movers_down"] is None or brief["movers_down"].empty:
-                st.caption("데이터 없음")
+                st.caption("오늘 하락한 종목이 없습니다")
             else:
                 st.dataframe(brief["movers_down"][["종목", "현재값", "전일 대비(%)"]].round(2),
                              width="stretch", hide_index=True)
@@ -2349,10 +2452,9 @@ with tab9:
                 st.write(", ".join(brief["failed"]))
                 st.caption("해외 서버에서 Yahoo 조회가 간헐적으로 막힐 수 있습니다. "
                            "실패가 많으면 잠시 후 다시 실행해 주세요.")
-        download_csv(pd.concat([brief["picks_us"], brief["picks_kr"]], ignore_index=True)
-                     if not (brief["picks_us"] is None or brief["picks_us"].empty
-                             or brief["picks_kr"] is None or brief["picks_kr"].empty)
-                     else pd.DataFrame(),
+        _dl = [d for d in (brief["picks_us"], brief["picks_kr"])
+               if d is not None and not d.empty]
+        download_csv(pd.concat(_dl, ignore_index=True) if _dl else pd.DataFrame(),
                      "📥 데일리 추천 종목 CSV", "daily_picks.csv")
 
 st.markdown("---")
