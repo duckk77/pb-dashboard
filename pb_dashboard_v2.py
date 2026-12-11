@@ -627,6 +627,9 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
     국내 종목은 Yahoo 시총이 원화 단위이므로 fx_krw_per_usd(원/달러)로
     나눠 달러로 환산한다. PBR 50배 초과·PER 500배 초과는 Yahoo 오값일
     가능성이 커 결측으로 둔다(실제 PBR이 50배를 넘는 경우는 드물다).
+    하한도 둔다: PER 0.5배 미만·PBR 0.1배 미만·PSR 0.02배 미만은
+    Yahoo 오값(예: 삼성전자 trailingPE 0.02)일 가능성이 커 결측으로
+    둬야 재무제표 보완이 채울 수 있다.
     """
     if not info or len(info) < 5:
         return None
@@ -640,14 +643,16 @@ def valuation_row_from_info(name: str, info: dict, is_target: bool = False,
     if info.get("currency") == "KRW" and isinstance(fx_krw_per_usd, float) \
             and not np.isnan(fx_krw_per_usd) and fx_krw_per_usd > 0:
         mcap = mcap / fx_krw_per_usd
-    def _sane(v, cap):
-        return v if (np.isnan(v) or v <= cap) else np.nan
+    def _sane(v, lo, cap):
+        if np.isnan(v):
+            return v
+        return v if lo <= v <= cap else np.nan
     return {
         "종목명": name,
-        "PER(TTM)": _sane(_num("trailingPE"), 500),
-        "Fwd PER": _sane(_num("forwardPE"), 500),
-        "PBR": _sane(_num("priceToBook"), 50),
-        "PSR": _num("priceToSalesTrailing12Months"),
+        "PER(TTM)": _sane(_num("trailingPE"), 0.5, 500),
+        "Fwd PER": _sane(_num("forwardPE"), 0.5, 500),
+        "PBR": _sane(_num("priceToBook"), 0.1, 50),
+        "PSR": _sane(_num("priceToSalesTrailing12Months"), 0.02, 200),
         "ROE(%)": _pct_field("returnOnEquity"),
         "영업이익률(%)": _pct_field("operatingMargins"),
         "매출성장률(%)": _pct_field("revenueGrowth"),
@@ -669,6 +674,9 @@ def valuation_row_from_statements(name: str, market_cap, net_income, equity,
     fx_krw_per_usd(원/달러)로 나눠 달러로 통일해야 한다 — 나누지 않으면
     시총(달러)/순이익(원화)처럼 단위가 섞여 PER·PBR이 환율(약 1,470배)만큼
     작아진다. 호출 측은 종목 통화가 KRW일 때만 fx를 넘긴다.
+    계산된 배수에도 상·하한 sanity를 둔다: 시총 단위가 어긋나면
+    PER·PBR이 환율 배수만큼 튀므로, 범위 밖 값은 쓰레기값으로 보고
+    NaN으로 둔다(실제처럼 표시하지 않음).
     """
     def _f(v):
         return float(v) if isinstance(v, (int, float)) and not np.isnan(v) else np.nan
@@ -680,12 +688,14 @@ def valuation_row_from_statements(name: str, market_cap, net_income, equity,
             oi / fx_krw_per_usd, rev / fx_krw_per_usd
     def _ratio(a, b):
         return a / b if not (np.isnan(a) or np.isnan(b) or b == 0) else np.nan
+    def _sane_ratio(v, lo, cap):
+        return v if (np.isnan(v) or lo <= v <= cap) else np.nan
     row = {
         "종목명": name,
-        "PER(TTM)": _ratio(mc, ni),
+        "PER(TTM)": _sane_ratio(_ratio(mc, ni), 0.5, 500),
         "Fwd PER": np.nan,  # 재무제표로는 추정 불가 — 비워 둔다
-        "PBR": _ratio(mc, eq),
-        "PSR": _ratio(mc, rev),
+        "PBR": _sane_ratio(_ratio(mc, eq), 0.1, 50),
+        "PSR": _sane_ratio(_ratio(mc, rev), 0.02, 200),
         "ROE(%)": _ratio(ni, eq) * 100 if not np.isnan(_ratio(ni, eq)) else np.nan,
         "영업이익률(%)": _ratio(oi, rev) * 100 if not np.isnan(_ratio(oi, rev)) else np.nan,
         "매출성장률(%)": np.nan,
@@ -757,18 +767,22 @@ def _fetch_one_fundamental(name: str, is_target: bool):
     if core_missing:
         try:
             mcap = np.nan
-            mcap_from_row = False  # True면 이미 달러 환산된 값이라 fx를 또 나누면 안 됨
-            try:
-                mcap = float(tk.fast_info["market_cap"])
-            except Exception:
-                pass
-            if np.isnan(mcap) and row is not None and not np.isnan(row["시총(10억$)"]):
+            # 시총은 info 행 값(valuation_row_from_info에서 이미 달러로 환산됨)을
+            # 우선 사용한다. fast_info 시총은 이미 달러 단위인 것으로 보인다:
+            # 이전 코드는 KRW 종목이라 보고 환율로 나눴는데, 그 경우 PER이
+            # 1,470배 작아지는 오류(삼성전자 PER 0.02)가 실제로 관측됐다.
+            # 따라서 fast_info 값에는 환율을 나누지 않는다. 시총 단위가
+            # 어긋나도 valuation_row_from_statements의 sanity 범위가
+            # 쓰레기 배수를 NaN으로 막는다.
+            if row is not None and not np.isnan(row["시총(10억$)"]):
                 mcap = row["시총(10억$)"] * 1e9
-                mcap_from_row = True
+            else:
+                try:
+                    mcap = float(tk.fast_info["market_cap"])
+                except Exception:
+                    pass
             fx = _usd_krw_rate()
             is_krw = info.get("currency") == "KRW"
-            if is_krw and not np.isnan(fx) and fx > 0 and not mcap_from_row:
-                mcap = mcap / fx  # fast_info 시총도 원화 단위일 수 있다
             inc, bal = tk.income_stmt, tk.balance_sheet
             stmt = valuation_row_from_statements(
                 name, mcap,
