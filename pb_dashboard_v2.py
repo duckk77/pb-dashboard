@@ -45,6 +45,75 @@ def now_kst_str():
 def kst_today():
     return now_kst().date()
 
+# --- 지표 기준일 표시 (2026-12-13 사용자 지시) ---
+# 실시간이 아니라 전일 종가/당일 결정값 기준임을 값 옆에 작게 적는다.
+# 날짜는 데이터 소스가 준 실제 마지막 관측일만 쓰고, 모르면 "기준일 미상"으로
+# 둔다(조회 시각을 기준일인 것처럼 쓰지 않는다).
+def _asof_date(value):
+    """Timestamp/date/문자열 -> date. 해석 불가·결측이면 None."""
+    try:
+        if value is None:
+            return None
+        ts = pd.Timestamp(value)
+        if pd.isna(ts):
+            return None
+        return ts.date()
+    except Exception:
+        return None
+
+def asof_short(value):
+    """기준일 짧은 표기 '12/11'. 모르면 '—'."""
+    d = _asof_date(value)
+    return f"{d.month}/{d.day}" if d else "—"
+
+def asof_label(value, kind="종가", today=None):
+    """기준일 라벨: 과거면 '12/11 종가 기준', 오늘이면 '오늘 12/12 당일 값 기준'.
+    오늘 값은 장중이면 종가 확정 전일 수 있어 '종가'라고 단정하지 않는다.
+    kind='결정값'이면 FRED 금리처럼 발표값인 지표용 표기가 된다."""
+    d = _asof_date(value)
+    if d is None:
+        return "기준일 미상"
+    today = _asof_date(today) or kst_today()
+    if d == today:
+        return f"오늘 {d.month}/{d.day} 당일 값 기준"
+    if d > today:
+        return f"{d.month}/{d.day} 기준"
+    return f"{d.month}/{d.day} {kind} 기준"
+
+def series_asof(series):
+    """시리즈의 마지막 유효 관측 시점. 없으면 None."""
+    try:
+        s = pd.Series(series).dropna()
+        return s.index[-1] if len(s) else None
+    except Exception:
+        return None
+
+def frame_asof_label(df, kind="종가"):
+    """열별 마지막 관측일이 다를 수 있는 표의 기준일 범위 라벨.
+    예: '자산별 12/10~12/12 종가 기준'. 전부 같으면 단일 라벨."""
+    dates = []
+    if df is not None and not df.empty:
+        for col in df.columns:
+            d = _asof_date(series_asof(df[col]))
+            if d:
+                dates.append(d)
+    if not dates:
+        return "기준일 미상"
+    lo, hi = min(dates), max(dates)
+    if lo == hi:
+        return asof_label(hi, kind)
+    return f"자산별 {lo.month}/{lo.day}~{hi.month}/{hi.day} {kind} 기준"
+
+def series_range_label(series, kind="종가"):
+    """계산 구간 라벨: '2023-12-12 ~ 12/11 종가 기준'."""
+    try:
+        s = pd.Series(series).dropna()
+    except Exception:
+        return "기준일 미상"
+    if s.empty:
+        return "기준일 미상"
+    return f"{_asof_date(s.index[0])} ~ {asof_label(s.index[-1], kind)}"
+
 def relative_strength_pct(series, benchmark, periods=21):
     """벤치마크 대비 상대수익률(%): (종목 수익률+1)/(벤치마크 수익률+1)-1.
     공통 거래일만 사용하고, 데이터가 부족하면 NaN(가짜 값 만들지 않음)."""
@@ -176,6 +245,7 @@ with st.sidebar:
     st.markdown("---")
     st.caption("데이터: Yahoo Finance · FinanceDataReader(FRED/KRX) · pykrx")
     st.caption("색상 관례: 상승 빨강 / 하락 파랑 (국내 기준)")
+    st.caption("지표 옆 작은 글씨는 기준일입니다 — 실시간이 아니라 전일 종가/당일 결정값 기준입니다.")
 freq_map = {"일봉": "D", "주봉": "W", "월봉": "ME", "연봉": "YE"}
 resample_freq = freq_map[freq_option]
 
@@ -646,7 +716,8 @@ def zscore_percentile(series: pd.Series, window: int = 252) -> dict:
     mu, sd = float(tail.mean()), float(tail.std())
     z = (last - mu) / sd if sd > 0 else 0.0
     pctile = float((tail <= last).mean() * 100)
-    return {"last": last, "z": float(z), "percentile": pctile, "n": len(tail)}
+    return {"last": last, "z": float(z), "percentile": pctile, "n": len(tail),
+            "asof": tail.index[-1]}
 
 def compute_regime_score(factors: dict) -> tuple:
     """매크로 레짐 점수 0~100 (50=중립, 높을수록 Risk-On).
@@ -666,6 +737,7 @@ def compute_regime_score(factors: dict) -> tuple:
         wsum += weight
         rows.append({
             "지표": label, "현재값": round(st_["last"], 3),
+            "기준일": asof_short(st_.get("asof")),
             "z-score": round(st_["z"], 2), "백분위(%)": round(st_["percentile"], 1),
             "방향": "상승=Risk-On" if sign > 0 else "상승=Risk-Off",
             "기여도": round(contrib, 3), "가중치": weight,
@@ -887,7 +959,8 @@ def flow_proxy_row(name: str, df: pd.DataFrame):
         return None
     close = df["Close"].astype(float).dropna()
     ret20 = (close.iloc[-1] / close.iloc[-21] - 1) * 100 if len(close) > 20 else np.nan
-    return {"종목": name, "수급점수(-5~+5)": score, "판정": verdict,
+    return {"종목": name, "기준일": asof_short(close.index[-1]),
+            "수급점수(-5~+5)": score, "판정": verdict,
             "최근20일수익률(%)": ret20, "CMF20": summary.get("CMF20", np.nan),
             "MFI14": summary.get("MFI14", np.nan),
             "OBV20일변화(평균거래량배)": summary.get("OBV_20일변화(평균거래량배)", np.nan),
@@ -2232,7 +2305,8 @@ def fetch_daily_briefing():
            "regime_score": None, "regime_label": "판단 불가", "regime_top": [],
            "picks_us": pd.DataFrame(), "picks_kr": pd.DataFrame(),
            "movers_up": pd.DataFrame(), "movers_down": pd.DataFrame(),
-           "failed": [], "asof": "—"}
+           "failed": [], "asof": "—", "index_asof": "기준일 미상",
+           "regime_asof": "기준일 미상", "picks_asof": "기준일 미상"}
     if yf is None:
         out["failed"].append("yfinance 미설치")
         return out
@@ -2246,6 +2320,7 @@ def fetch_daily_briefing():
             rows["자산"] = rows["자산"].map(label_map).fillna(rows["자산"])
             out["index_rows"] = rows
             out["asof"] = str(idx_df.index[-1].date())
+            out["index_asof"] = frame_asof_label(idx_df)
     except Exception:
         out["failed"].append("지수 조회 실패")
     # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (730일)
@@ -2274,6 +2349,10 @@ def fetch_daily_briefing():
             if len(ratio) >= 20:
                 factor_series["구리/금 비율"] = (ratio, +1, 0.9)
         score, detail = compute_regime_score(factor_series)
+        if factor_series:
+            out["regime_asof"] = frame_asof_label(
+                pd.DataFrame({k: v[0] for k, v in factor_series.items()}),
+                kind="결정값")
         out["regime_score"] = score
         out["regime_label"] = regime_label(score)
         if detail is not None and not detail.empty:
@@ -2348,6 +2427,8 @@ def fetch_daily_briefing():
                 "근거": " · ".join(reasons) if reasons else "—",
                 "주의": " · ".join(cautions) if cautions else "—",
             })
+        if not prices.empty:
+            out["picks_asof"] = frame_asof_label(prices)
         picks_df = pd.DataFrame(picks)
         if not picks_df.empty:
             picks_df = picks_df.sort_values("데일리 점수", ascending=False).reset_index(drop=True)
@@ -2521,6 +2602,8 @@ with tab1:
                     ("최대 낙폭 (MDD)", pct(stats["mdd"])),
                     ("최근 1년 범위 내 위치", f"{pos*100:.0f}%"),
                 ], per_row=3)
+                st.caption(f"{target_t1} {asof_label(df_raw.index[-1])} · 조회 {now_kst_str()} KST"
+                           " · 실시간 아님 (전일 종가/당일 값)")
 
             # --- 자동 신호 요약 (신규) ---
             signals = []
@@ -2538,7 +2621,9 @@ with tab1:
             if sh_macd and "H" in df.columns:
                 signals.append("MACD 히스토그램 양전환 구간" if last["H"] > 0 else "MACD 히스토그램 음전환 구간")
             if signals:
-                st.markdown(f'<div class="insight"><b>오늘의 신호 요약 · {target_t1}</b><br>' + " &nbsp;|&nbsp; ".join(signals) + "</div>", unsafe_allow_html=True)
+                st.markdown(f'<div class="insight"><b>오늘의 신호 요약 · {target_t1}</b> '
+                            f'<span style="color:#5B6472;font-size:12px">({asof_label(df.index[-1])})</span><br>'
+                            + " &nbsp;|&nbsp; ".join(signals) + "</div>", unsafe_allow_html=True)
                 st.markdown("")
 
             rows = 1 + int(sh_vol and "Volume" in df.columns) + int(sh_macd) + int(sh_rsi)
@@ -2597,6 +2682,7 @@ with tab1:
                     ("거래량 급증률 RVOL", _fmt(flow_summary["RVOL"], "{:.2f}배")),
                     ("VWAP 괴리율", _fmt(flow_summary["VWAP괴리(%)"], "{:+.2f}%")),
                 ], per_row=3)
+                st.caption(f"수급 프록시 {asof_label(df_raw.index[-1])} · 가격·거래량 기반 추정")
                 flow_tail = flow_df.tail(250)
                 ff = make_subplots(rows=2, cols=1, shared_xaxes=True,
                                    row_heights=[0.55, 0.45], vertical_spacing=0.08)
@@ -2673,6 +2759,9 @@ with tab2:
                     st.plotly_chart(style_fig(fb2, height=340, title="팩터별 기여도 (오른쪽=Risk-On 쪽)"), width="stretch")
             if not regime_detail.empty:
                 st.dataframe(regime_detail, width="stretch", hide_index=True)
+                st.caption(f"팩터 {frame_asof_label(pd.DataFrame({k: v[0] for k, v in factor_series.items()}), kind='결정값')}"
+                           f" · 조회 {now_kst_str()} KST — FRED 금리·스프레드는 발표 지연으로 며칠 전 결정값일 수 있습니다."
+                           " 팩터별 날짜는 표의 기준일 열을 보세요.")
             missing = [label for label, *_ in REGIME_FACTORS if label not in factor_series]
             if missing:
                 st.caption("조회 실패로 제외된 지표: " + ", ".join(missing))
@@ -2697,6 +2786,7 @@ with tab2:
                 fh.add_hline(y=35, line_dash="dot", line_color=DOWN)
                 fh.update_yaxes(range=[0, 100], title_text="레짐 점수")
                 st.plotly_chart(style_fig(fh, height=420, title="매크로 레짐 점수 히스토리"), width="stretch")
+                st.caption(f"히스토리 {series_range_label(hist, kind='결정값')}")
                 transitions = regime_transitions(hist)
                 if not transitions.empty:
                     cur = transitions.iloc[-1]
@@ -2747,6 +2837,7 @@ with tab2:
             if use_log_scale and not norm:
                 f2.update_yaxes(type="log", secondary_y=False); f2.update_yaxes(type="log", secondary_y=True)
             st.plotly_chart(style_fig(f2, height=600, title="다중 자산 비교"), width="stretch")
+            st.caption(f"{frame_asof_label(m_df)} · 조회 {now_kst_str()} KST · 실시간 아님")
 
             # 성과 요약표 + 상관관계 (신규)
             rows = []
@@ -2810,7 +2901,7 @@ with tab2:
                     download_csv(flow_table, "📥 수급 프록시 비교 CSV", "preset_flow_proxy.csv")
                 if flow_failed:
                     st.caption("조회 실패로 제외된 종목: " + ", ".join(flow_failed))
-                st.caption(f"조회 시각 {flow_at} KST · 출처: Yahoo Finance 가격·거래량 (프록시 계산)")
+                st.caption(f"조회 시각 {flow_at} KST · 종목별 기준일은 표의 기준일 열 · 출처: Yahoo Finance 가격·거래량 (프록시 계산)")
 
     st.markdown("---")
     st.markdown("### 단일 지표 절대값 듀얼 축 비교")
@@ -2848,6 +2939,8 @@ with tab2:
                     f_abs.update_yaxes(type="log", secondary_y=False, row=1, col=1)
                     f_abs.update_yaxes(type="log", secondary_y=True, row=1, col=1)
                 st.plotly_chart(style_fig(f_abs, height=620, title=f"{abs_l_single} vs {abs_r_in} (절대값)"), width="stretch")
+                st.caption(f"{abs_l_single} {asof_label(series_asof(abs_df[abs_l_single]))} · "
+                           f"{abs_r_in} {asof_label(series_asof(abs_df[abs_r_in]), kind='결정값')}")
                 total_corr = abs_df[abs_l_single].pct_change().corr(abs_df[abs_r_in].pct_change())
                 st.markdown(f'<div class="insight">전체 기간 일별 수익률 상관계수: <b>{total_corr:.2f}</b> — '
                             + ("두 자산이 대체로 같은 방향으로 움직였습니다." if total_corr > 0.3 else
@@ -2907,6 +3000,8 @@ with tab2:
                                 macro_map[lb] = d["Close"]
                                 transform_map[lb] = tr
                 sens_df = macro_sensitivity(stock_df["Close"], macro_map, transform_map)
+                st.caption(f"{sens_target} {series_range_label(stock_df['Close'])} · "
+                           f"매크로 {frame_asof_label(pd.DataFrame(macro_map), kind='결정값') if macro_map else '기준일 미상'}")
                 if sens_df.empty:
                     st.warning("민감도를 계산할 매크로 데이터가 부족합니다.")
                 else:
@@ -2960,6 +3055,7 @@ with tab3:
                 if use_log_scale:
                     f3.update_yaxes(type="log")
                 st.plotly_chart(style_fig(f3, height=420, title=f"{t_a} · 최근 3년 주가"), width="stretch")
+                st.caption(f"{t_a} {asof_label(df_3y.index[-1])}")
             st.markdown("#### 섹터 내 경쟁사 펀더멘털 비교")
             st.markdown('<p class="section-note">출처: Yahoo Finance(info, 비면 재무제표로 계산), '
                         '한국 종목은 그래도 비는 지표를 네이버 금융으로 채워 표 출처 열에 명시합니다. '
@@ -2979,7 +3075,8 @@ with tab3:
                 with st.spinner("펀더멘털 로딩 중... (병렬 조회, 1시간 캐시)"):
                     res, failed_peers = fetch_fundamentals(tuple(pl), t_a)
             if st.session_state.get("t3_run"):
-                st.caption(f"조회 시각 {now_kst_str()} KST · 성공 {len(res)}/{len(pl)}종목")
+                st.caption(f"조회 시각 {now_kst_str()} KST · 성공 {len(res)}/{len(pl)}종목"
+                           " · 지표 기준: 최근 공시·전일 종가 (실시간 아님)")
             if failed_peers:
                 st.caption("조회 실패로 제외된 종목: " + ", ".join(failed_peers)
                            + " (해외 서버에서 Yahoo 조회가 간헐적으로 막힐 수 있습니다)")
@@ -3042,6 +3139,8 @@ with tab4:
             al = list(dict.fromkeys([s.strip() for s in pt.split(",") if s.strip()]))
             df_m = fetch_multi(al, ps)
             if not df_m.empty and df_m.shape[1] > 1:
+                st.caption(f"가격 데이터 {series_range_label(df_m.iloc[:, 0])} · {frame_asof_label(df_m)}"
+                           f" · 조회 {now_kst_str()} KST")
                 rd = df_m.pct_change().dropna()
                 cm = rd.corr()
                 st.subheader("상관관계 히트맵")
@@ -3200,6 +3299,9 @@ with tab5:
                 if use_log_scale:
                     fig_div.update_yaxes(type="log")
                 st.plotly_chart(style_fig(fig_div, height=440, title=f"{target_t5} 주가 · 배당 시점"), width="stretch")
+                st.caption(f"주가 {asof_label(df_price.index[-1])}"
+                           + (f" · 마지막 배당락일 {asof_short(divs_5y.index[-1])}" if len(divs_5y) else "")
+                           + f" · 조회 {now_kst_str()} KST")
 
                 if not div_plot_data.empty:
                     div_table = div_plot_data.copy().sort_index(ascending=False)
@@ -3319,7 +3421,8 @@ with tab6:
             df_quant, failures, fetched_at = fetch_screener_data_100(market_sel)
             st.caption(f"조회 시각 {fetched_at} KST · 성공 {len(df_quant)}종목 / 실패 {len(failures)}종목 · "
                        f"{time.time() - _t0:.1f}초 (캐시 적중 시 즉시 표시) · 출처: Yahoo Finance"
-                       " (한국 종목 결측·오값은 네이버 금융 보완, 종목별 출처 열 참고)")
+                       " (한국 종목 결측·오값은 네이버 금융 보완, 종목별 출처 열 참고)"
+                       " · 지표 기준: 최근 공시·전일 종가 (실시간 아님)")
             if failures:
                 with st.expander(f"조회 실패 {len(failures)}종목 (랭킹에서 제외됨)"):
                     st.write(", ".join(failures))
@@ -3390,6 +3493,13 @@ with tab7:
                     fig_r.add_hline(y=0, line_color="#B9BEC7", row=2, col=1)
             st.plotly_chart(style_fig(fig_r, height=600, title="KOSPI200 실제 지수 · KODEX200 수급 프록시"),
                             width="stretch")
+            _asof7 = []
+            if ks200 is not None and not ks200.empty:
+                _asof7.append(f"KOSPI200 {asof_label(ks200.index[-1])}")
+            if kodex is not None and not kodex.empty:
+                _asof7.append(f"KODEX200 {asof_label(kodex.index[-1])}")
+            if _asof7:
+                st.caption(" · ".join(_asof7) + f" · 조회 {now_kst_str()} KST")
             if flow_summary7:
                 def _f7(v, fmt="{:.2f}"):
                     return "—" if v is None or (isinstance(v, float) and np.isnan(v)) else fmt.format(v)
@@ -3401,7 +3511,7 @@ with tab7:
                     ("VWAP 괴리율", _f7(flow_summary7["VWAP괴리(%)"], "{:+.2f}%")),
                 ], per_row=3)
                 st.caption("해석: OBV·CMF가 오르면 거래량이 상승 쪽에 실리고 있다는 프록시 신호입니다. "
-                           "투자자별 실제 순매수와는 다를 수 있습니다.")
+                           f"투자자별 실제 순매수와는 다를 수 있습니다. (KODEX200 {asof_label(kodex.index[-1])})")
             # 실제 베이시스 프록시: KODEX200 가격 vs 지수 괴리 (단순 참고용)
             if ks200 is not None and not ks200.empty and kodex is not None and not kodex.empty:
                 joined = pd.concat([ks200["Close"].rename("지수"), kodex["Close"].rename("ETF")],
@@ -3414,7 +3524,8 @@ with tab7:
                             f'<div class="insight">KODEX200/지수 가격 비율의 최근 1년 백분위는 '
                             f'<b>{z["percentile"]:.0f}%</b> (z-score {z["z"]:+.2f})입니다. '
                             'ETF가 지수 대비 평소보다 비싸게/싸게 거래되는지를 보는 참고 지표이며, '
-                            '선물 베이시스와는 다릅니다.</div>', unsafe_allow_html=True)
+                            f'선물 베이시스와는 다릅니다. <span style="color:#5B6472;font-size:12px">'
+                            f'({asof_label(joined.index[-1])})</span></div>', unsafe_allow_html=True)
 
     if show_sim:
         with st.expander("시뮬레이션 — 가상 데이터 (실제 투자자별 포지션 아님)", expanded=True):
@@ -3560,7 +3671,7 @@ with tab8:
                 summary, _ = flow_indicators(d)
                 ret_1m = float(d["Close"].iloc[-1] / d["Close"].iloc[-22] - 1) * 100 if len(d) > 22 else np.nan
                 fb_rows.append({
-                    "ETF": name, "티커": ticker,
+                    "ETF": name, "티커": ticker, "기준일": asof_short(d.index[-1]),
                     "최근가": round(float(d["Close"].iloc[-1]), 0),
                     "1개월 수익률(%)": round(ret_1m, 2) if not np.isnan(ret_1m) else np.nan,
                     "거래량 급증률(RVOL)": round(summary.get("RVOL", np.nan), 2),
@@ -3574,7 +3685,8 @@ with tab8:
         if fb_rows:
             st.dataframe(pd.DataFrame(fb_rows), width="stretch", hide_index=True)
             st.caption("상대수익이 양수면 최근 1개월 KODEX 200보다 강했다는 뜻입니다 "
-                       "(가격 기반 프록시이며 실제 패시브 자금 유입액이 아닙니다).")
+                       "(가격 기반 프록시이며 실제 패시브 자금 유입액이 아닙니다). "
+                       f"ETF 가격 {frame_asof_label(pd.DataFrame(fb_prices))} · 조회 {now_kst_str()} KST")
             fb_df = pd.DataFrame(fb_prices).ffill().dropna(how="all")
             if not fb_df.empty:
                 norm_fb = fb_df / fb_df.iloc[0] * 100
@@ -3587,6 +3699,7 @@ with tab8:
         else:
             st.error("폴백 ETF 데이터도 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
     else:
+        st.caption(f"KRX 구성내역 {asof_label(used_date, kind='결정값')} · 조회 {now_kst_str()} KST")
         metric_row([
             ("분석 ETF 수", f"{df_pdf_master['ETF명'].nunique()}개"),
             ("추적 종목 수", f"{df_pdf_master['종목명'].nunique()}개"),
@@ -3648,7 +3761,7 @@ with tab9:
     else:
         with st.spinner("데일리 자료 조회 중... (지수·레짐·추천 종목 병렬 조회)"):
             brief = fetch_daily_briefing()
-        st.caption(f"기준 시각 {brief['fetched_at']} KST · 데이터 기준일 {brief['asof']} · "
+        st.caption(f"조회 시각 {brief['fetched_at']} KST · 지수 {brief.get('index_asof', '기준일 미상')} · "
                    "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         # 1) 오늘 시장 한눈에
         st.markdown("#### 오늘 시장 한눈에")
@@ -3660,8 +3773,9 @@ with tab9:
                 chg = r["전일 대비(%)"]
                 delta = "—" if np.isnan(chg) else f"{chg:+.2f}%"
                 val = f"{r['현재값']:,.2f}"
-                items.append((r["자산"], val, delta))
+                items.append((f"{r['자산']} ({asof_label(r.get('기준일'))})", val, delta))
             metric_row(items, per_row=3)
+            st.caption("카드 이름 옆 날짜가 각 지수의 기준일입니다 — 미국 지수는 한국보다 하루 전 종가일 수 있습니다.")
         # 2) 오늘의 레짐 한 줄 요약 (탭2와 같은 계산 재사용)
         st.markdown("#### 오늘의 레짐 한 줄 요약")
         rs = brief["regime_score"]
@@ -3675,12 +3789,14 @@ with tab9:
                 top_txt = " · ".join(f"{lab}(기여 {c:+.2f}, z {z:+.2f})"
                                      for lab, c, z in brief["regime_top"])
                 st.markdown(f"가장 크게 작용한 요인: {top_txt}")
-            st.caption("자세한 팩터별 기여도와 히스토리는 글로벌 비교 탭에서 확인하세요.")
+            st.caption(f"레짐 팩터 {brief.get('regime_asof', '기준일 미상')} · "
+                       "자세한 팩터별 기여도와 히스토리는 글로벌 비교 탭에서 확인하세요.")
         # 3) 추천 종목 Top 10 (종합 점수) — 아래 버킷 섹션과 별개
         st.markdown("#### 오늘의 추천 종목 Top 10 — 종합 점수")
         st.markdown("점수 = 모멘텀(30) + 수급(30) + 밸류에이션(20) + 레짐 적합(20).")
         st.markdown("Risk-Off 국면이면 저변동성·배당에, Risk-On 국면이면 모멘텀에 가점을 줍니다.")
-        st.caption("각 종목의 근거·주의를 표 아래 목록에서도 확인하세요. 추천은 투자 자문이 아닙니다.")
+        st.caption(f"추천 종목 가격 {brief.get('picks_asof', '기준일 미상')} · "
+                   "각 종목의 근거·주의를 표 아래 목록에서도 확인하세요. 추천은 투자 자문이 아닙니다.")
         show_cols = ["종목", "데일리 점수", "1개월(%)", "3개월(%)", "MFI", "CMF",
                      "RVOL", "Fwd PER", "ROE(%)"]
         for market, dfp in [("🇺🇸 미국", brief["picks_us"]), ("🇰🇷 한국", brief["picks_kr"])]:
@@ -3753,14 +3869,14 @@ with tab9:
             if brief["movers_up"] is None or brief["movers_up"].empty:
                 st.caption("오늘 상승한 종목이 없습니다")
             else:
-                st.dataframe(brief["movers_up"][["종목", "현재값", "전일 대비(%)"]].round(2),
+                st.dataframe(brief["movers_up"][["종목", "현재값", "전일 대비(%)", "기준일"]].round(2),
                              width="stretch", hide_index=True)
         with mc2:
             st.markdown("##### 🔻 급락 Top 3")
             if brief["movers_down"] is None or brief["movers_down"].empty:
                 st.caption("오늘 하락한 종목이 없습니다")
             else:
-                st.dataframe(brief["movers_down"][["종목", "현재값", "전일 대비(%)"]].round(2),
+                st.dataframe(brief["movers_down"][["종목", "현재값", "전일 대비(%)", "기준일"]].round(2),
                              width="stretch", hide_index=True)
         if brief["failed"]:
             with st.expander(f"조회 실패 {len(brief['failed'])}건 (추천에서 제외됨)"):
