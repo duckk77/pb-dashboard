@@ -32,6 +32,34 @@ except Exception:
 # 탭8에서 필요할 때만 지연 import한다(첫 로딩 단축).
 krx_stock = None
 
+# 서버(Streamlit Cloud)는 UTC라 datetime.now()를 그대로 쓰면 조회 시각이
+# 한국 시간보다 9시간 이르게 표시된다. 화면에 보이는 시각·기준일은 전부 KST.
+KST = datetime.timezone(datetime.timedelta(hours=9))
+
+def now_kst():
+    return datetime.datetime.now(KST)
+
+def now_kst_str():
+    return now_kst().strftime("%Y-%m-%d %H:%M")
+
+def kst_today():
+    return now_kst().date()
+
+def relative_strength_pct(series, benchmark, periods=21):
+    """벤치마크 대비 상대수익률(%): (종목 수익률+1)/(벤치마크 수익률+1)-1.
+    공통 거래일만 사용하고, 데이터가 부족하면 NaN(가짜 값 만들지 않음)."""
+    try:
+        joined = pd.concat([series, benchmark], axis=1, join="inner").dropna()
+        if len(joined) <= periods:
+            return float("nan")
+        s_ret = float(joined.iloc[-1, 0] / joined.iloc[-1 - periods, 0])
+        b_ret = float(joined.iloc[-1, 1] / joined.iloc[-1 - periods, 1])
+        if b_ret == 0:
+            return float("nan")
+        return (s_ret / b_ret - 1) * 100
+    except Exception:
+        return float("nan")
+
 # ============================================================
 # 0. 페이지 / 테마 설정
 # ============================================================
@@ -39,7 +67,7 @@ st.set_page_config(
     page_title="PB 전문 투자 대시보드",
     page_icon="◆",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",  # 모바일에서는 사이드바 자동 접힘
 )
 
 # 팔레트: 딥 네이비 + 웜 골드 + 틸 (PB / 프라이빗뱅킹 무드)
@@ -121,6 +149,16 @@ st.markdown(
         .hero p { font-size:12.5px; line-height:1.55; }
         [data-testid="stMetricValue"] { font-size:16px; }
         [data-testid="stMetric"] { min-height:74px; padding:9px 10px; }
+        /* 휴대폰: 좌우 여백 축소, 지표 카드·차트 열이 2열→줄바꿈으로 쌓이게 */
+        .block-container { padding-left:0.8rem; padding-right:0.8rem; padding-top:0.8rem; }
+        [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
+        [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+            min-width:calc(50% - 0.5rem); flex:1 1 calc(50% - 0.5rem);
+        }
+        .stTabs [data-baseweb="tab"] { padding:6px 8px; }
+        [data-testid="stDataFrame"] { font-size:12px; }
+        .insight { font-size:13px; padding:11px 12px; }
+        .section-note { font-size:12.5px; }
     }
     </style>
     <div class="hero">
@@ -2125,7 +2163,7 @@ def fetch_daily_briefing():
            "failed", "asof"} — 실패한 항목은 failed에 모아 화면에 알린다.
     지수·레짐·종목 가격을 병렬로 받고, 수급·info도 병렬로 받는다.
     탭을 열 때마다 새로 조회하지 않고 캐시를 재사용한다."""
-    fetched_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    fetched_at = now_kst_str()
     out = {"fetched_at": fetched_at, "index_rows": pd.DataFrame(),
            "regime_score": None, "regime_label": "판단 불가", "regime_top": [],
            "picks_us": pd.DataFrame(), "picks_kr": pd.DataFrame(),
@@ -2832,8 +2870,7 @@ with tab3:
                 with st.spinner("펀더멘털 로딩 중... (병렬 조회, 1시간 캐시)"):
                     res, failed_peers = fetch_fundamentals(tuple(pl), t_a)
             if st.session_state.get("t3_run"):
-                kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
-                st.caption(f"조회 시각 {kst:%Y-%m-%d %H:%M} KST · 성공 {len(res)}/{len(pl)}종목")
+                st.caption(f"조회 시각 {now_kst_str()} KST · 성공 {len(res)}/{len(pl)}종목")
             if failed_peers:
                 st.caption("조회 실패로 제외된 종목: " + ", ".join(failed_peers)
                            + " (해외 서버에서 Yahoo 조회가 간헐적으로 막힐 수 있습니다)")
@@ -3114,9 +3151,9 @@ with tab6:
         # 실패 목록을 따로 모아 반환하고, 성공한 종목만으로 랭킹을 만든다.
         # 반환: (DataFrame, 실패 종목 목록, 조회 시각 문자열)
         target_list = list(dict.fromkeys(
-            TOP_US_100 if market_type == "미국 대형주 (S&P 100)" else TOP_KR_100_NAMES))
-        fetched_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        if yf is None and market_type == "미국 대형주 (S&P 100)":
+            TOP_US_100 if market_type.startswith("미국") else TOP_KR_100_NAMES))
+        fetched_at = now_kst_str()
+        if yf is None and market_type.startswith("미국"):
             return pd.DataFrame(), target_list, fetched_at
 
         def _fetch_one(name):
@@ -3155,21 +3192,23 @@ with tab6:
         failures = [n for n in target_list if n in set(failures)]
         return pd.DataFrame(res), failures, fetched_at
 
-    st.markdown("### 대형주 100 멀티팩터 퀀트 스크리너")
+    st.markdown("### 대형주 멀티팩터 퀀트 스크리너")
     col_q1, col_q2 = st.columns([1, 4])
     with col_q1:
-        market_sel = st.radio("분석 시장", ["미국 대형주 (S&P 100)", "한국 대형주 (KOSPI 100)"])
+        market_sel = st.radio("분석 시장", [f"미국 대형주 ({len(TOP_US_100)}종목)",
+                                          f"한국 대형주 ({len(TOP_KR_100_NAMES)}종목)"])
         factors_sel = st.multiselect("순위 합산 지표", list(FACTOR_CONFIG.keys()),
                                      default=["PER (Fwd / 낮을수록)", "EV/EBITDA (낮을수록)", "ROE (%) (높을수록)", "이익 성장률 (%) (높을수록)"])
         top_n = st.slider("표시 종목 수", 10, 50, 20, step=5)
-        st.caption("100종목을 병렬 조회합니다. 첫 실행은 수십 초~수 분 걸릴 수 있고, 결과는 1시간 캐시됩니다. "
+        _n_universe = len(TOP_US_100) if market_sel.startswith("미국") else len(TOP_KR_100_NAMES)
+        st.caption(f"{_n_universe}종목을 병렬 조회합니다. 첫 실행은 수십 초~수 분 걸릴 수 있고, 결과는 1시간 캐시됩니다. "
                    "적자 등으로 PER·PBR 등이 0 이하인 종목은 해당 지표에서 최하위로 처리됩니다.")
         run_btn = st.button("랭킹 분석 실행", type="primary")
     with col_q2:
         if run_btn and factors_sel:
             _t0 = time.time()
             df_quant, failures, fetched_at = fetch_screener_data_100(market_sel)
-            st.caption(f"조회 시각 {fetched_at} · 성공 {len(df_quant)}종목 / 실패 {len(failures)}종목 · "
+            st.caption(f"조회 시각 {fetched_at} KST · 성공 {len(df_quant)}종목 / 실패 {len(failures)}종목 · "
                        f"{time.time() - _t0:.1f}초 (캐시 적중 시 즉시 표시) · 출처: Yahoo Finance"
                        " (한국 종목 결측·오값은 네이버 금융 보완, 종목별 출처 열 참고)")
             if failures:
@@ -3343,7 +3382,7 @@ with tab8:
         except Exception:
             return pd.DataFrame(), pd.DataFrame()
 
-    default_date = datetime.date.today() - datetime.timedelta(days=1)
+    default_date = kst_today() - datetime.timedelta(days=1)  # 서버 UTC 날짜 아님
     if default_date.weekday() >= 5:
         default_date -= datetime.timedelta(days=default_date.weekday() - 4)
     e_date = st.date_input("수급 추적 기준일자", value=default_date)
@@ -3402,6 +3441,8 @@ with tab8:
                         d = None
                     if d is not None and not d.empty:
                         fb_data[fb_futs[fut]] = d
+            _bench = fb_data.get(("069500.KS", "KODEX 200"))
+            _bench_close = _bench["Close"] if _bench is not None else None
             for ticker, name in fallback_etfs:
                 d = fb_data.get((ticker, name))
                 if d is None:
@@ -3417,9 +3458,14 @@ with tab8:
                     "MFI14": round(summary.get("MFI14", np.nan), 0),
                     "CMF20": round(summary.get("CMF20", np.nan), 3),
                     "VWAP 괴리(%)": round(summary.get("VWAP괴리(%)", np.nan), 2),
+                    "KODEX200 대비 상대수익 1개월(%)": round(
+                        relative_strength_pct(d["Close"], _bench_close, 21), 2)
+                    if _bench_close is not None else np.nan,
                 })
         if fb_rows:
             st.dataframe(pd.DataFrame(fb_rows), width="stretch", hide_index=True)
+            st.caption("상대수익이 양수면 최근 1개월 KODEX 200보다 강했다는 뜻입니다 "
+                       "(가격 기반 프록시이며 실제 패시브 자금 유입액이 아닙니다).")
             fb_df = pd.DataFrame(fb_prices).ffill().dropna(how="all")
             if not fb_df.empty:
                 norm_fb = fb_df / fb_df.iloc[0] * 100
@@ -3493,7 +3539,7 @@ with tab9:
     else:
         with st.spinner("데일리 자료 조회 중... (지수·레짐·추천 종목 병렬 조회)"):
             brief = fetch_daily_briefing()
-        st.caption(f"기준 시각 {brief['fetched_at']} (한국 시간) · 데이터 기준일 {brief['asof']} · "
+        st.caption(f"기준 시각 {brief['fetched_at']} KST · 데이터 기준일 {brief['asof']} · "
                    "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         # 1) 오늘 시장 한눈에
         st.markdown("#### 오늘 시장 한눈에")
