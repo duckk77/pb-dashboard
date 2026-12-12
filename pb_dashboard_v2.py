@@ -1417,17 +1417,41 @@ def _statement_value(df, labels):
     return np.nan
 
 def valuation_display_frame(vdf: pd.DataFrame) -> pd.DataFrame:
-    """밸류에이션 표 표시용 프레임. 숫자 열에 None·문자열이 섞여 들어와도
-    숫자로 강제 변환해 결측(NaN)으로 만들고, 화면에서는 Styler의
-    na_rep="—"로 표시한다. 라이브에서 결측이 문자열 "None"으로 보이던
-    문제(2026-12-12 검증) 방지 — 데이터 자체는 NaN으로 유지해 CSV·
-    산점도·중앙값 계산에 영향이 없다."""
+    """밸류에이션 표 표시용 프레임(문자열). 숫자 열에 None·문자열이 섞여
+    들어와도 숫자로 강제 변환한 뒤 소수 2자리 문자열로 바꾸고, 결측은
+    "—"로 표시한다. Styler na_rep는 Streamlit st.dataframe이 무시해
+    결측이 문자열 "None"으로 보이던 문제(2026-12-12 라이브 검증)를
+    피하려고 표시 단계에서 직접 문자열화한다. 원본 vdf는 NaN 유지라
+    CSV·산점도·중앙값 계산에 영향이 없다."""
     disp = vdf.set_index("종목명").drop(columns=["대상여부"], errors="ignore").copy()
     for col in disp.columns:
         if col == "데이터 출처":
             continue
-        disp[col] = pd.to_numeric(disp[col], errors="coerce")
-    return disp.round(2)
+        num = pd.to_numeric(disp[col], errors="coerce")
+        disp[col] = ["—" if pd.isna(v) else f"{v:,.2f}" for v in num]
+    return disp
+
+def valuation_cell_colors(vdf: pd.DataFrame) -> pd.DataFrame:
+    """ROE·영업이익률 열의 배경색(연녹→진녹). 표시 프레임이 문자열이라
+    background_gradient를 못 쓰므로, 원본 숫자값으로 색을 직접 계산해
+    Styler.apply에 넘긴다. 결측·그 외 열은 빈 스타일."""
+    disp = vdf.set_index("종목명").drop(columns=["대상여부"], errors="ignore")
+    colors = pd.DataFrame("", index=disp.index, columns=disp.columns)
+    for col in ["ROE(%)", "영업이익률(%)"]:
+        if col not in disp.columns:
+            continue
+        num = pd.to_numeric(disp[col], errors="coerce")
+        lo, hi = num.min(), num.max()
+        for idx, v in num.items():
+            if pd.isna(v) or pd.isna(lo) or pd.isna(hi) or hi == lo:
+                continue
+            t = (v - lo) / (hi - lo)  # 0..1
+            # 흰색(255,255,255) -> 연녹 진하게(46,139,87) 보간, 글자는 검정 유지
+            r, g, b = (int(255 + (46 - 255) * t * 0.55),
+                       int(255 + (139 - 255) * t * 0.55),
+                       int(255 + (87 - 255) * t * 0.55))
+            colors.loc[idx, col] = f"background-color: rgb({r},{g},{b})"
+    return colors
 
 # 탭4 자산군 프리셋: 이름 -> {자산: 목표비중(%)}. 과거 백테스트용 출발점일
 # 뿐이며 추천 배분이 아니다(화면에 명시).
@@ -2448,9 +2472,8 @@ with tab3:
                     st.markdown(f'<div class="insight"><b>{t_a}</b> — ' + " · ".join(parts) + "</div>",
                                 unsafe_allow_html=True)
                 st.dataframe(
-                    valuation_display_frame(vdf).style
-                    .background_gradient(subset=["ROE(%)", "영업이익률(%)"], cmap="Greens")
-                    .format(na_rep="—", precision=2),
+                    valuation_display_frame(vdf).style.apply(
+                        lambda _: valuation_cell_colors(vdf), axis=None),
                     width="stretch",
                 )
                 st.caption("— 표시는 조회 불가·오값으로 제외된 결측입니다 (0이 아닙니다).")
