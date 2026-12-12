@@ -4,6 +4,7 @@ PB 전문 투자 대시보드 v2 - 세련된 Private Banking 스타일 리디자
 필요 패키지: streamlit, FinanceDataReader, yfinance, plotly, pandas, numpy, pykrx
 """
 import datetime
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -23,6 +24,10 @@ try:
     import yfinance as yf
 except Exception:
     yf = None
+try:
+    import requests
+except Exception:
+    requests = None
 # pykrx는 import만으로도 무겁고, 탭8에서만 쓴다. 앱 시작 시 불러오지 않고
 # 탭8에서 필요할 때만 지연 import한다(첫 로딩 단축).
 krx_stock = None
@@ -1561,8 +1566,221 @@ def _statement_currency(info: dict):
         return None
     return info.get("financialCurrency") or info.get("currency")
 
+# ---------- 네이버 금융 폴백 (한국 종목) ----------
+# Yahoo 조회가 실패하거나 핵심 지표가 결측인 한국 종목은 네이버 금융
+# 모바일 API(m.stock.naver.com)로 채운다. 2026-12-12 이 VM(해외)에서
+# integration/finance 응답 200 확인 — Streamlit Cloud에서도 같은 JSON
+# 경로를 쓴다. 값은 전부 네이버가 준 실제 값이며, 화면 출처 열에
+# "네이버 금융"으로 명시한다. 네이버도 실패하면 결측(—)으로 둔다.
+_NAVER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36",
+    "Referer": "https://m.stock.naver.com/",
+}
+_VALUATION_NUMERIC_FIELDS = ["PER(TTM)", "Fwd PER", "PBR", "PSR", "ROE(%)",
+                             "영업이익률(%)", "매출성장률(%)", "배당수익률(%)",
+                             "시총(10억$)"]
+
+
+def kr_stock_code(name_or_ticker):
+    """한국 종목 6자리 코드. 한글명은 KR_CODE_MAP, '005930'·'005930.KS'
+    형태도 받는다. 한국 종목이 아니면 None."""
+    s = str(name_or_ticker or "").strip()
+    if s in KR_CODE_MAP:
+        s = KR_CODE_MAP[s]
+    m = re.fullmatch(r"(\d{6})(?:\.(?:KS|KQ))?", s, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def _naver_num(value):
+    """네이버 표시 문자열('5.64배', '3.16%', '31,809원') -> float.
+    'N/A'·'-'·빈 값은 NaN."""
+    if value is None:
+        return np.nan
+    s = str(value).strip().replace(",", "")
+    if s in ("", "-", "N/A", "n/a"):
+        return np.nan
+    s = re.sub(r"(배|%|원)$", "", s)
+    try:
+        return float(s)
+    except ValueError:
+        return np.nan
+
+
+def parse_naver_market_value(value):
+    """네이버 시총 문자열('1,049조 4,070억', '15조 3,262억', '2,912억')
+    -> 원화 float. 파싱 불가하면 NaN."""
+    if value is None:
+        return np.nan
+    s = str(value).replace(",", "").strip()
+    total, matched = 0.0, False
+    for unit, mult in (("조", 1e12), ("억", 1e8), ("만", 1e4)):
+        m = re.search(rf"([\d.]+)\s*{unit}", s)
+        if m:
+            total += float(m.group(1)) * mult
+            matched = True
+    return total if matched and total > 0 else np.nan
+
+
+def _naver_finance_series(finance_payload, title):
+    """네이버 연간 재무에서 (실적 연도 키 오름차순, 값 목록). 컨센서스
+    (isConsensus=Y) 연도는 제외한다 — 추정치를 실적처럼 쓰지 않기 위함."""
+    try:
+        info = (finance_payload or {}).get("financeInfo") or {}
+        actual_keys = sorted(t["key"] for t in info.get("trTitleList", [])
+                               if t.get("isConsensus") != "Y")
+        for row in info.get("rowList", []):
+            if row.get("title") == title:
+                cols = row.get("columns") or {}
+                return actual_keys, [_naver_num((cols.get(k) or {}).get("value"))
+                                      for k in actual_keys]
+    except Exception:
+        pass
+    return [], []
+
+
+def valuation_row_from_naver(name, integration, finance=None,
+                             is_target=False, fx_per_usd=np.nan):
+    """네이버 금융 JSON -> 밸류에이션 표 1행. 핵심 지표가 전부 비면 None.
+
+    integration.totalInfos에서 PER·추정PER(Fwd)·PBR·배당수익률·시총,
+    finance(연간)에서 ROE·영업이익률·매출성장률(최근 실적 연도 YoY)·
+    PSR(시총/최근 실적 매출, 재무 수치는 억원 단위)을 채운다.
+    ROE는 재무 ROE가 없으면 EPS/BPS로 근사한다. 배수 sanity 범위는
+    Yahoo 행과 동일하게 적용한다."""
+    if not integration:
+        return None
+    infos = {i.get("code"): i.get("value")
+             for i in integration.get("totalInfos", []) if isinstance(i, dict)}
+
+    def _sane(v, lo, cap):
+        return v if (np.isnan(v) or lo <= v <= cap) else np.nan
+
+    ttm_per = _sane(_naver_num(infos.get("per")), 0.5, 500)
+    fwd_per = _cross_check_fwd_per(
+        ttm_per, _sane(_naver_num(infos.get("cnsPer")), 0.5, 500))
+    mcap_krw = parse_naver_market_value(infos.get("marketValue"))
+    mcap_usd_bn = np.nan
+    if not np.isnan(mcap_krw) and isinstance(fx_per_usd, float) \
+            and not np.isnan(fx_per_usd) and fx_per_usd > 0:
+        mcap_usd_bn = mcap_krw / fx_per_usd / 1e9
+
+    def _latest(title):
+        _, vals = _naver_finance_series(finance, title)
+        vals = [v for v in vals if not np.isnan(v)]
+        return vals[-1] if vals else np.nan
+
+    roe = _latest("ROE")
+    if np.isnan(roe):
+        eps, bps = _naver_num(infos.get("eps")), _naver_num(infos.get("bps"))
+        if not np.isnan(eps) and not np.isnan(bps) and bps != 0:
+            roe = eps / bps * 100
+    _, rev_vals = _naver_finance_series(finance, "매출액")
+    rev_pairs = [v for v in rev_vals if not np.isnan(v)]
+    rev_growth = np.nan
+    if len(rev_pairs) >= 2 and rev_pairs[-2] > 0:
+        rev_growth = (rev_pairs[-1] / rev_pairs[-2] - 1) * 100
+        if rev_growth > 100:
+            rev_growth = np.nan  # Yahoo 행과 같은 상한 sanity
+    psr = np.nan
+    if not np.isnan(mcap_krw) and rev_pairs and rev_pairs[-1] > 0:
+        psr = _sane(mcap_krw / (rev_pairs[-1] * 1e8), 0.02, 200)
+    div = _naver_num(infos.get("dividendYieldRatio"))
+    if not np.isnan(div) and not (0 <= div <= 15):
+        div = np.nan
+    row = {
+        "종목명": name,
+        "PER(TTM)": ttm_per,
+        "Fwd PER": fwd_per,
+        "PBR": _sane(_naver_num(infos.get("pbr")), 0.1, 50),
+        "PSR": psr,
+        "ROE(%)": roe,
+        "영업이익률(%)": _latest("영업이익률"),
+        "매출성장률(%)": rev_growth,
+        "배당수익률(%)": div,
+        "시총(10억$)": mcap_usd_bn,
+        "대상여부": "대상" if is_target else "피어",
+        "데이터 출처": "네이버 금융",
+    }
+    if all(np.isnan(row[k]) for k in _VALUATION_NUMERIC_FIELDS):
+        return None
+    return row
+
+
+def merge_valuation_rows(base, fallback):
+    """base(Yahoo 행)의 결측 숫자 필드를 fallback(네이버 행)으로 채운다.
+    채운 값이 있으면 출처에 '+네이버 금융'을 붙인다. base가 없으면
+    fallback 그대로, fallback이 없으면 base 그대로."""
+    if base is None:
+        return fallback
+    if fallback is None:
+        return base
+    filled = False
+    for k in _VALUATION_NUMERIC_FIELDS:
+        bv, fv = base.get(k), fallback.get(k)
+        if (bv is None or (isinstance(bv, float) and np.isnan(bv))) \
+                and isinstance(fv, float) and not np.isnan(fv):
+            base[k] = fv
+            filled = True
+    if filled and "네이버" not in str(base.get("데이터 출처", "")):
+        base["데이터 출처"] = f"{base.get('데이터 출처', '')}+네이버 금융".lstrip("+")
+    # 네이버 Fwd가 채워졌으면 TTM과 다시 교차 검증한다
+    base["Fwd PER"] = _cross_check_fwd_per(base.get("PER(TTM)"),
+                                           base.get("Fwd PER"))
+    return base
+
+
+def _naver_get_json(url):
+    if requests is None:
+        return None
+    try:
+        r = requests.get(url, headers=_NAVER_HEADERS, timeout=10)
+        if r.status_code != 200:
+            return None
+        return r.json()
+    except Exception:
+        return None
+
+
+def fetch_naver_fundamental(name, is_target, base_row=None):
+    """한국 종목 네이버 금융 조회. integration 먼저, 그래도 ROE·
+    영업이익률·매출성장률·PSR이 비면 연간 재무까지 조회한다.
+    base_row가 있으면 병합한 행을, 없으면 네이버 행을 반환. 실패 시
+    base_row를 그대로 반환한다(결측 유지)."""
+    code = kr_stock_code(name)
+    if not code:
+        return base_row
+    integration = _naver_get_json(
+        f"https://m.stock.naver.com/api/stock/{code}/integration")
+    if integration is None:
+        return base_row
+    fx = _fx_per_usd("KRW")
+    naver_row = valuation_row_from_naver(name, integration, None,
+                                         is_target, fx)
+    merged = merge_valuation_rows(
+        dict(base_row) if base_row is not None else None, naver_row)
+    needs_finance = merged is None or any(
+        merged.get(k) is None
+        or (isinstance(merged.get(k), float) and np.isnan(merged[k]))
+        for k in ["ROE(%)", "영업이익률(%)", "매출성장률(%)", "PSR"])
+    if needs_finance:
+        finance = _naver_get_json(
+            f"https://m.stock.naver.com/api/stock/{code}/finance/annual")
+        if finance is not None:
+            naver_row = valuation_row_from_naver(name, integration, finance,
+                                                 is_target, fx)
+            # integration만으로 만든 행의 ROE 근사(EPS/BPS)가 재무 ROE를
+            # 막지 않도록, 병합을 base_row부터 다시 한다
+            merged = merge_valuation_rows(
+                dict(base_row) if base_row is not None else None, naver_row)
+    return merged
+
+
 def _fetch_one_fundamental(name: str, is_target: bool):
-    """종목 1개 펀더멘털. info 우선, 핵심 지표가 하나라도 비면 재무제표로 보완."""
+    """종목 1개 펀더멘털. Yahoo info 우선, 핵심 지표가 비면 Yahoo
+    재무제표로 보완하고, 한국 종목은 그래도 비는 지표를 네이버 금융
+    폴백으로 채운다(출처 열에 명시)."""
+    if yf is None:
+        return fetch_naver_fundamental(name, is_target)
     tk = yf.Ticker(get_yf_ticker(name))
     row = None
     info = {}
@@ -1612,7 +1830,7 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                 fx_per_usd=fx_stmt)
             if stmt is not None:
                 if row is None:
-                    return stmt
+                    row = stmt
                 filled = False
                 for k, v in stmt.items():
                     if k in row and isinstance(row[k], float) and np.isnan(row[k]) \
@@ -1628,14 +1846,21 @@ def _fetch_one_fundamental(name: str, is_target: bool):
                                                        row.get("Fwd PER"))
         except Exception:
             pass
+    # 한국 종목 네이버 금융 폴백: Yahoo 조회가 실패했거나(row None)
+    # 지표가 하나라도 결측이면 네이버 값으로 채운다. 전부 차 있으면
+    # 추가 조회 없이 그대로 반환한다.
+    if kr_stock_code(name) and (row is None or any(
+            row.get(k) is None
+            or (isinstance(row.get(k), float) and np.isnan(row[k]))
+            for k in _VALUATION_NUMERIC_FIELDS)):
+        row = fetch_naver_fundamental(name, is_target, row)
     return row
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_fundamentals(names: tuple, target: str):
     """피어 펀더멘털 병렬 조회(1시간 캐시). 반환: (행 목록, 실패 종목 목록)."""
     rows, failed = {}, []
-    if yf is None:
-        return [], list(names)
+    # yf가 없어도 한국 종목은 네이버 금융 폴백으로 조회할 수 있다
     with ThreadPoolExecutor(max_workers=6) as ex:
         futs = {ex.submit(_fetch_one_fundamental, n, n == target): n for n in names}
         for fut in as_completed(futs):
@@ -2458,7 +2683,8 @@ with tab3:
                     f3.update_yaxes(type="log")
                 st.plotly_chart(style_fig(f3, height=420, title=f"{t_a} · 최근 3년 주가"), width="stretch")
             st.markdown("#### 섹터 내 경쟁사 펀더멘털 비교")
-            st.markdown('<p class="section-note">출처: Yahoo Finance(info, 비면 재무제표로 계산해 표에 명시). '
+            st.markdown('<p class="section-note">출처: Yahoo Finance(info, 비면 재무제표로 계산), '
+                        '한국 종목은 그래도 비는 지표를 네이버 금융으로 채워 표 출처 열에 명시합니다. '
                         '음수 PER은 적자라 \'싸다\'는 뜻이 아니며, 산점도와 피어 중앙값에서 제외합니다. '
                         '시총 단위는 10억 달러이며 국내 종목도 달러 환산값입니다.</p>', unsafe_allow_html=True)
             pl = list(dict.fromkeys([t_a] + [x.strip() for x in pa.split(",") if x.strip()]))
@@ -2471,9 +2697,6 @@ with tab3:
                 st.info("펀더멘털 비교는 종목마다 여러 번 조회해 첫 로딩이 깁니다. "
                         "위 버튼을 누르면 실행하고, 이후 1시간은 캐시로 바로 표시됩니다.")
                 res, failed_peers = [], []
-            elif yf is None:
-                st.warning("yfinance를 불러오지 못해 펀더멘털 비교를 할 수 없습니다.")
-                res, failed_peers = [], pl
             else:
                 with st.spinner("펀더멘털 로딩 중... (병렬 조회, 1시간 캐시)"):
                     res, failed_peers = fetch_fundamentals(tuple(pl), t_a)
