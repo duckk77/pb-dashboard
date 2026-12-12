@@ -384,6 +384,98 @@ def perf_stats(prices: pd.Series, periods_per_year: int = 252) -> dict:
         "low_52w_proxy": s.tail(periods_per_year).min(),
     }
 
+def _long_only_weights(w: np.ndarray) -> np.ndarray:
+    """가중치를 롱온리(음수→0)로 만들고 합 1로 정규화. 전부 0이면 동일 비중."""
+    w = np.clip(np.asarray(w, dtype=float), 0, None)
+    w = np.where(np.isfinite(w), w, 0.0)
+    s = float(w.sum())
+    if s <= 0:
+        return np.full(len(w), 1.0 / len(w)) if len(w) else w
+    return w / s
+
+def _clean_returns(returns: pd.DataFrame) -> pd.DataFrame:
+    r = pd.DataFrame(returns).dropna(how="any")
+    return r
+
+def min_variance_weights(returns: pd.DataFrame) -> np.ndarray | None:
+    """글로벌 최소분산 비중 (롱온리). 공분산 역행렬 닫힌 해 + 릿지 정규화.
+
+    자산 2개 미만·관측 30일 미만이면 None. 특이 공분산(동일 자산 등)은
+    pinv로 폴백한다. 클리핑 후 재정규화하므로 순수 최소분산보다
+    변동성이 아주 조금 클 수 있다."""
+    r = _clean_returns(returns)
+    if r.shape[1] < 2 or len(r) < 30:
+        return None
+    cov = np.cov(r.values, rowvar=False)
+    cov = np.atleast_2d(cov)
+    ridge = 1e-8 * max(float(np.trace(cov)) / cov.shape[0], 1e-12)
+    cov = cov + np.eye(cov.shape[0]) * ridge
+    ones = np.ones(cov.shape[0])
+    try:
+        inv_ones = np.linalg.solve(cov, ones)
+    except np.linalg.LinAlgError:
+        inv_ones = np.linalg.pinv(cov) @ ones
+    return _long_only_weights(inv_ones)
+
+def max_sharpe_weights(returns: pd.DataFrame, rf_annual: float = 0.0) -> np.ndarray | None:
+    """최대 샤프(접선) 비중 (롱온리). w ∝ Σ⁻¹(μ − rf).
+
+    초과수익이 전부 0 이하이면 최소분산 비중으로 폴백한다."""
+    r = _clean_returns(returns)
+    if r.shape[1] < 2 or len(r) < 30:
+        return None
+    mu = r.values.mean(axis=0) - rf_annual / 252.0
+    if np.all(mu <= 0):
+        return min_variance_weights(r)
+    cov = np.cov(r.values, rowvar=False)
+    cov = np.atleast_2d(cov)
+    ridge = 1e-8 * max(float(np.trace(cov)) / cov.shape[0], 1e-12)
+    cov = cov + np.eye(cov.shape[0]) * ridge
+    try:
+        w = np.linalg.solve(cov, mu)
+    except np.linalg.LinAlgError:
+        w = np.linalg.pinv(cov) @ mu
+    return _long_only_weights(w)
+
+def portfolio_optimization(returns: pd.DataFrame, rf_annual: float = 0.0) -> dict:
+    """동일비중·최소분산·최대샤프 3개 포트폴리오의 비중과 연환산 지표.
+
+    반환: {"weights": DataFrame(자산 × 전략, %), "stats": DataFrame(전략 ×
+    연 기대수익률/연 변동성/샤프), "cloud": DataFrame(무작위 포트폴리오
+    500개의 연 변동성·연 기대수익률·샤프)}.
+    연 기대수익률·변동성은 과거 일별 수익률의 단순 연환산(×252, ×√252)이며
+    비용·세금 미반영, 미래 수익을 보장하지 않는다. 데이터가 부족하면 {}."""
+    r = _clean_returns(returns)
+    if r.shape[1] < 2 or len(r) < 30:
+        return {}
+    n = r.shape[1]
+    mu = r.values.mean(axis=0) * 252
+    cov = np.cov(r.values, rowvar=False) * 252
+    w_eq = np.full(n, 1.0 / n)
+    w_mv = min_variance_weights(r)
+    w_ms = max_sharpe_weights(r, rf_annual)
+    strategies = {"동일비중": w_eq, "최소분산": w_mv, "최대샤프": w_ms}
+    w_rows, s_rows = [], []
+    for name, w in strategies.items():
+        if w is None:
+            continue
+        ret = float(mu @ w)
+        vol = float(np.sqrt(max(w @ cov @ w, 0.0)))
+        sharpe = (ret - rf_annual) / vol if vol > 0 else np.nan
+        w_rows.append(pd.Series(w * 100, index=r.columns, name=name))
+        s_rows.append({"전략": name, "연 기대수익률(%)": round(ret * 100, 2),
+                       "연 변동성(%)": round(vol * 100, 2),
+                       "샤프": round(sharpe, 2) if not np.isnan(sharpe) else np.nan})
+    rng = np.random.default_rng(7)
+    cloud_w = rng.dirichlet(np.ones(n), size=500)
+    cloud_ret = cloud_w @ mu * 100
+    cloud_vol = np.sqrt(np.einsum("ij,jk,ik->i", cloud_w, cov, cloud_w)) * 100
+    cloud = pd.DataFrame({"연 변동성(%)": cloud_vol, "연 기대수익률(%)": cloud_ret})
+    cloud["샤프"] = (cloud["연 기대수익률(%)"] - rf_annual * 100) / cloud["연 변동성(%)"]
+    return {"weights": pd.DataFrame(w_rows).T.round(2),
+            "stats": pd.DataFrame(s_rows).set_index("전략"),
+            "cloud": cloud}
+
 def style_fig(fig, height=560, title=None):
     """모든 차트 공통 스타일. 범례는 차트 아래, 제목은 왼쪽 위로 분리해 겹침 방지."""
     fig.update_layout(
@@ -2432,6 +2524,30 @@ with tab4:
                         contrib_df = pd.DataFrame({"자산": sa, "목표비중(%)": nw * 100, "연 기대수익 기여(%)": contrib * 100}).round(2)
                         st.markdown("#### 자산별 비중 · 수익 기여도")
                         st.dataframe(contrib_df.set_index("자산"), width="stretch")
+
+                        # 최적 비중 (신규): 동일비중·최소분산·최대샤프 비교 + 무작위 포트폴리오 산포도
+                        st.markdown("#### 최적 비중 — 최소분산 · 최대샤프")
+                        st.markdown('<p class="section-note">과거 일별 수익률의 평균·공분산으로 계산한 시뮬레이션입니다. '
+                                    '비용·세금 미반영, 미래 수익을 보장하지 않으며, 최적 비중은 과거 데이터에 민감해 그대로 따라 하면 안 됩니다.</p>', unsafe_allow_html=True)
+                        opt = portfolio_optimization(rd[sa])
+                        if opt:
+                            st.dataframe(opt["weights"], width="stretch")
+                            st.dataframe(opt["stats"], width="stretch")
+                            cloud = opt["cloud"]
+                            fig_opt = go.Figure()
+                            fig_opt.add_trace(go.Scatter(x=cloud["연 변동성(%)"], y=cloud["연 기대수익률(%)"],
+                                                         mode="markers", name="무작위 포트폴리오(500개)",
+                                                         marker=dict(size=3, color="#B9C2CF", opacity=0.6)))
+                            opt_colors = {"동일비중": SLATE, "최소분산": TEAL, "최대샤프": NAVY}
+                            for strat in opt["stats"].index:
+                                fig_opt.add_trace(go.Scatter(
+                                    x=[opt["stats"].loc[strat, "연 변동성(%)"]],
+                                    y=[opt["stats"].loc[strat, "연 기대수익률(%)"]],
+                                    mode="markers+text", name=strat, text=[strat], textposition="top center",
+                                    marker=dict(size=12, color=opt_colors.get(strat, NAVY),
+                                                line=dict(color="#FFFFFF", width=1.5))))
+                            fig_opt.update_layout(xaxis_title="연 변동성(%)", yaxis_title="연 기대수익률(%)")
+                            st.plotly_chart(style_fig(fig_opt, height=460, title="효율적 프론티어 근사 (무작위 포트폴리오 산포도)"), width="stretch")
 
 # ---------------- [탭 5] 배당 트래커 ----------------
 with tab5:
