@@ -165,11 +165,11 @@ TOP_KR_100_NAMES = [
     "대한항공", "KT", "SK", "에코프로비엠", "에코프로", "아모레퍼시픽", "한화오션", "삼성에스디에스",
     "현대글로비스", "S-Oil", "LG생활건강", "엔씨소프트", "한온시스템", "현대건설", "LG", "두산밥캣",
     "금양", "한화솔루션", "현대제철", "코웨이", "강원랜드", "HPSP", "유한양행", "롯데지주", "삼성증권",
-    "카카오페이", "한국금융지주", "한미약품", "삼성중공업", "한국타이어앤테크놀로지", "현대중공업",
+    "카카오페이", "한국금융지주", "한미약품", "삼성중공업", "한국타이어앤테크놀로지",
     "SK아이이테크놀로지", "SK스퀘어", "오리온", "미래에셋증권", "DB손해보험", "한진칼", "팬오션", "GS",
     "한국가스공사", "현대백화점", "포스코인터내셔널", "넷마블", "두산", "호텔신라", "LS", "GS건설",
     "대한유화", "HD현대", "이마트", "한국앤컴퍼니", "롯데쇼핑", "CJ제일제당", "한화", "신세계",
-    "금호석유", "SK바이오사이언스", "SK바이오팜", "에스원", "제이콘텐트리", "제이와이피엔터", "에스엠",
+    "금호석유화학", "SK바이오사이언스", "SK바이오팜", "에스원", "콘텐트리중앙", "JYP Ent.", "에스엠",
 ]
 
 THEME_MAP = {
@@ -260,6 +260,75 @@ KR_CODE_MAP = {
     "고려아연": "010130.KS", "크래프톤": "259960.KS", "엔씨소프트": "036570.KS",
     "넷마블": "251270.KS", "이마트": "139480.KS", "신세계": "004170.KS",
     "현대백화점": "069960.KS",
+    # 스크리너 한국 대형주(TOP_KR_100_NAMES) 나머지 전 종목: 맵에 없으면
+    # KRX 목록 조회가 막힌 클라우드에서 한글명이 그대로 야후에 넘어가
+    # 조회가 실패한다(97종목 중 63개가 그 상태였다). 아래 코드는
+    # 2026-12-12 네이버 금융 자동완성 API 실조회로 이름·거래소를 확인함.
+    # 사명 변경 반영: 금호석유->금호석유화학, 제이콘텐트리->콘텐트리중앙,
+    # 제이와이피엔터->JYP Ent. 현대중공업은 HD현대중공업과 같은 종목이라
+    # 목록에서 중복 제거했다.
+    "삼성물산": "028260.KS",
+    "카카오뱅크": "323410.KS",
+    "LG전자": "066570.KS",
+    "한국전력": "015760.KS",
+    "SK이노베이션": "096770.KS",
+    "HMM": "011200.KS",
+    "우리금융지주": "316140.KS",
+    "기업은행": "024110.KS",
+    "삼성화재": "000810.KS",
+    "KT&G": "033780.KS",
+    "두산에너빌리티": "034020.KS",
+    "대한항공": "003490.KS",
+    "KT": "030200.KS",
+    "SK": "034730.KS",
+    "에코프로": "086520.KQ",
+    "아모레퍼시픽": "090430.KS",
+    "삼성에스디에스": "018260.KS",
+    "현대글로비스": "086280.KS",
+    "LG생활건강": "051900.KS",
+    "한온시스템": "018880.KS",
+    "현대건설": "000720.KS",
+    "LG": "003550.KS",
+    "두산밥캣": "241560.KS",
+    "금양": "001570.KS",
+    "한화솔루션": "009830.KS",
+    "현대제철": "004020.KS",
+    "코웨이": "021240.KS",
+    "강원랜드": "035250.KS",
+    "HPSP": "403870.KQ",
+    "롯데지주": "004990.KS",
+    "삼성증권": "016360.KS",
+    "카카오페이": "377300.KS",
+    "한국금융지주": "071050.KS",
+    "한미약품": "128940.KS",
+    "한국타이어앤테크놀로지": "161390.KS",
+    "SK아이이테크놀로지": "361610.KS",
+    "SK스퀘어": "402340.KS",
+    "오리온": "271560.KS",
+    "미래에셋증권": "006800.KS",
+    "DB손해보험": "005830.KS",
+    "한진칼": "180640.KS",
+    "팬오션": "028670.KS",
+    "GS": "078930.KS",
+    "한국가스공사": "036460.KS",
+    "포스코인터내셔널": "047050.KS",
+    "두산": "000150.KS",
+    "호텔신라": "008770.KS",
+    "LS": "006260.KS",
+    "GS건설": "006360.KS",
+    "대한유화": "006650.KS",
+    "HD현대": "267250.KS",
+    "한국앤컴퍼니": "000240.KS",
+    "롯데쇼핑": "023530.KS",
+    "CJ제일제당": "097950.KS",
+    "한화": "000880.KS",
+    "금호석유화학": "011780.KS",
+    "SK바이오사이언스": "302440.KS",
+    "SK바이오팜": "326030.KS",
+    "에스원": "012750.KS",
+    "콘텐트리중앙": "036420.KS",
+    "JYP Ent.": "035900.KQ",
+    "에스엠": "041510.KQ",
 }
 
 def get_yf_ticker(name_or_ticker: str) -> str:
@@ -1265,6 +1334,7 @@ def screener_row_from_info(name: str, info: dict):
         "earningsQuarterlyGrowth": _pct_field("earningsQuarterlyGrowth"),
         "dividendYield": (lambda v: 0.0 if np.isnan(v) else v)(dividend_yield_pct(info)),
         "marketCap": info.get("marketCap", np.nan),
+        "데이터 출처": "Yahoo Finance",
     }
 
 # 밸류에이션 배수: 0 이하(적자·자본잠식 등)는 '싸다'가 아니라 비교 불가로 본다
@@ -1774,6 +1844,67 @@ def fetch_naver_fundamental(name, is_target, base_row=None):
                 dict(base_row) if base_row is not None else None, naver_row)
     return merged
 
+
+# 스크리너(탭6) 한국 종목 네이버 보완: 밸류에이션 행(네이버) -> 스크리너 행.
+# EV/EBITDA·이익성장률은 네이버에서 가져오지 않으므로 결측(NaN)으로 둔다
+# (없는 값을 지어내지 않는다). Fwd PER이 없으면 TTM PER로 대신 채우지 않는다
+# (라벨이 Fwd이므로 다른 지표를 넣으면 오독을 부른다).
+_SCREENER_FROM_VALUATION = {
+    "forwardPE": "Fwd PER",
+    "priceToBook": "PBR",
+    "priceToSalesTrailing12Months": "PSR",
+    "returnOnEquity": "ROE(%)",
+    "revenueGrowth": "매출성장률(%)",
+    "dividendYield": "배당수익률(%)",
+}
+# 이 하한보다 작은 배수는 Yahoo 오값으로 보고 네이버 값으로 교체한다
+# (밸류에이션 탭의 하한 sanity와 같은 기준).
+_SCREENER_MULTIPLE_FLOOR = {"forwardPE": 0.5, "priceToBook": 0.1,
+                            "priceToSalesTrailing12Months": 0.02}
+
+def screener_row_from_valuation(name: str, valuation_row):
+    """네이버 밸류에이션 행 -> 스크리너 1행. 행이 없으면 None."""
+    if not valuation_row:
+        return None
+    row = {"종목명": name, "enterpriseToEbitda": np.nan,
+           "earningsQuarterlyGrowth": np.nan, "데이터 출처": "네이버 금융"}
+    for field, vkey in _SCREENER_FROM_VALUATION.items():
+        v = valuation_row.get(vkey)
+        row[field] = float(v) if isinstance(v, (int, float)) else np.nan
+    mcap = valuation_row.get("시총(10억$)")
+    row["marketCap"] = float(mcap) * 1e9 if isinstance(mcap, (int, float)) else np.nan
+    return row
+
+def _screener_value_missing(field, value) -> bool:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return True
+    floor = _SCREENER_MULTIPLE_FLOOR.get(field)
+    return floor is not None and isinstance(value, (int, float)) and value < floor
+
+def merge_screener_row(base_row, naver_screener_row):
+    """Yahoo 스크리너 행의 결측·오값 필드만 네이버 행으로 채운다.
+    채운 값이 있으면 출처에 '+네이버 금융'을 붙인다."""
+    if naver_screener_row is None:
+        return base_row
+    if base_row is None:
+        return naver_screener_row
+    merged = dict(base_row)
+    filled = False
+    for field in list(_SCREENER_FROM_VALUATION) + ["marketCap"]:
+        if (_screener_value_missing(field, merged.get(field))
+                and not _screener_value_missing(field, naver_screener_row.get(field))):
+            merged[field] = naver_screener_row[field]
+            filled = True
+    if filled and "네이버" not in str(merged.get("데이터 출처", "")):
+        merged["데이터 출처"] = f"{merged.get('데이터 출처', '')}+네이버 금융".lstrip("+")
+    return merged
+
+def screener_needs_naver(row) -> bool:
+    """한국 종목 스크리너 행이 네이버 보완이 필요한 상태인지."""
+    if row is None:
+        return True
+    return any(_screener_value_missing(f, row.get(f))
+               for f in ["forwardPE", "priceToBook", "returnOnEquity"])
 
 def _fetch_one_fundamental(name: str, is_target: bool):
     """종목 1개 펀더멘털. Yahoo info 우선, 핵심 지표가 비면 Yahoo
@@ -2985,11 +3116,20 @@ with tab6:
         target_list = list(dict.fromkeys(
             TOP_US_100 if market_type == "미국 대형주 (S&P 100)" else TOP_KR_100_NAMES))
         fetched_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        if yf is None:
+        if yf is None and market_type == "미국 대형주 (S&P 100)":
             return pd.DataFrame(), target_list, fetched_at
 
         def _fetch_one(name):
-            return screener_row_from_info(name, yf.Ticker(get_yf_ticker(name)).info)
+            row = None
+            if yf is not None:
+                row = screener_row_from_info(name, yf.Ticker(get_yf_ticker(name)).info)
+            # 한국 종목은 Yahoo 조회 실패·핵심 지표 결측/오값 시 네이버 금융으로
+            # 채운다(사용자 지시 "야후 조회 안 되는 건 네이버로"). 출처 열에 명시.
+            if kr_stock_code(name) and screener_needs_naver(row):
+                naver_row = screener_row_from_valuation(
+                    name, fetch_naver_fundamental(name, False))
+                row = merge_screener_row(row, naver_row)
+            return row
 
         rows_by_name, failures = {}, []
         progress_bar = st.progress(0, text=f"{market_type} 지표 스캔 중...")
@@ -3030,7 +3170,8 @@ with tab6:
             _t0 = time.time()
             df_quant, failures, fetched_at = fetch_screener_data_100(market_sel)
             st.caption(f"조회 시각 {fetched_at} · 성공 {len(df_quant)}종목 / 실패 {len(failures)}종목 · "
-                       f"{time.time() - _t0:.1f}초 (캐시 적중 시 즉시 표시) · 출처: Yahoo Finance")
+                       f"{time.time() - _t0:.1f}초 (캐시 적중 시 즉시 표시) · 출처: Yahoo Finance"
+                       " (한국 종목 결측·오값은 네이버 금융 보완, 종목별 출처 열 참고)")
             if failures:
                 with st.expander(f"조회 실패 {len(failures)}종목 (랭킹에서 제외됨)"):
                     st.write(", ".join(failures))
@@ -3042,6 +3183,8 @@ with tab6:
                               "enterpriseToEbitda": "EV/EBITDA", "returnOnEquity": "ROE(%)",
                               "revenueGrowth": "매출성장(%)", "earningsQuarterlyGrowth": "이익성장(%)", "dividendYield": "배당(%)"}
                 display_cols = ["종합 순위", "종목명", "종합점수(100)", "합산 점수"] + rank_columns + [FACTOR_CONFIG[f]["field"] for f in factors_sel]
+                if "데이터 출처" in df_rank.columns:
+                    display_cols = display_cols + ["데이터 출처"]
                 df_display = (df_rank[display_cols].sort_values("종합 순위").head(top_n)
                               .reset_index(drop=True).rename(columns=rename_map).round(2))
                 st.markdown(f"#### {market_sel} 종합 퀀트 랭킹 · Top {top_n}")
