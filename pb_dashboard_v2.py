@@ -840,6 +840,70 @@ def flow_indicators(df: pd.DataFrame) -> tuple:
     }
     return summary, out
 
+def flow_proxy_score(summary: dict) -> tuple:
+    """수급 프록시 요약 -> (-5~+5 점수, 판정, 근거 문장).
+
+    CMF(±2)·OBV 20일 변화(±2)·MFI 구간(±1)을 합친 규칙 점수다.
+    실제 투자자별 매매가 아니라 가격·거래량 프록시의 방향 요약이며,
+    MFI 80 이상은 유입이 강해도 과열로 따로 표시한다."""
+    s = summary or {}
+    def _v(key):
+        v = s.get(key)
+        return float(v) if v is not None and not pd.isna(v) else np.nan
+    cmf, obv, mfi = _v("CMF20"), _v("OBV_20일변화(평균거래량배)"), _v("MFI14")
+    score, notes = 0, []
+    if not np.isnan(cmf):
+        score += 2 if cmf > 0.05 else 1 if cmf > 0 else -2 if cmf < -0.05 else -1 if cmf < 0 else 0
+        notes.append(f"CMF {cmf:+.3f}({'자금 유입 쪽' if cmf > 0 else '자금 유출 쪽' if cmf < 0 else '중립'})")
+    if not np.isnan(obv):
+        score += 2 if obv > 5 else 1 if obv > 0 else -2 if obv < -5 else -1 if obv < 0 else 0
+        notes.append(f"OBV 20일 {obv:+.1f}배")
+    if not np.isnan(mfi):
+        if mfi >= 80:
+            notes.append(f"MFI {mfi:.0f} 과열 구간")
+        elif mfi >= 55:
+            score += 1; notes.append(f"MFI {mfi:.0f} 매수 우위")
+        elif mfi <= 20:
+            notes.append(f"MFI {mfi:.0f} 과매도 구간")
+        elif mfi <= 45:
+            score -= 1; notes.append(f"MFI {mfi:.0f} 매도 우위")
+        else:
+            notes.append(f"MFI {mfi:.0f} 중립")
+    if np.isnan(cmf) and np.isnan(obv) and np.isnan(mfi):
+        return np.nan, "계산 불가", "거래량 데이터 부족"
+    verdict = ("유입 우세" if score >= 3 else "유입 쪽" if score >= 1 else
+               "유출 우세" if score <= -3 else "유출 쪽" if score <= -1 else "중립")
+    if not np.isnan(mfi) and mfi >= 80 and score > 0:
+        verdict += " · 과열 주의"
+    return score, verdict, " · ".join(notes)
+
+def flow_proxy_row(name: str, df: pd.DataFrame):
+    """종목 OHLCV -> 수급 프록시 비교 표 한 행 (계산 불가면 None)."""
+    summary, _ = flow_indicators(df)
+    if not summary:
+        return None
+    score, verdict, note = flow_proxy_score(summary)
+    if pd.isna(score):
+        return None
+    close = df["Close"].astype(float).dropna()
+    ret20 = (close.iloc[-1] / close.iloc[-21] - 1) * 100 if len(close) > 20 else np.nan
+    return {"종목": name, "수급점수(-5~+5)": score, "판정": verdict,
+            "최근20일수익률(%)": ret20, "CMF20": summary.get("CMF20", np.nan),
+            "MFI14": summary.get("MFI14", np.nan),
+            "OBV20일변화(평균거래량배)": summary.get("OBV_20일변화(평균거래량배)", np.nan),
+            "RVOL": summary.get("RVOL", np.nan),
+            "VWAP괴리(%)": summary.get("VWAP괴리(%)", np.nan), "근거": note}
+
+def flow_proxy_table(dfs: dict) -> pd.DataFrame:
+    """{종목: OHLCV} -> 수급점수 내림차순 비교 표. 실패 종목은 제외."""
+    rows = [r for name, df in (dfs or {}).items()
+            if (r := flow_proxy_row(name, df)) is not None]
+    if not rows:
+        return pd.DataFrame()
+    return (pd.DataFrame(rows)
+            .sort_values("수급점수(-5~+5)", ascending=False)
+            .reset_index(drop=True))
+
 # ============================================================
 # 2-2. 데일리 브리핑 — 순수 계산 함수 (Streamlit 없이 단위 테스트 가능)
 # ============================================================
@@ -2702,6 +2766,51 @@ with tab2:
                 fc.update_xaxes(tickangle=-30, tickfont=dict(size=10))
                 fc.update_yaxes(tickfont=dict(size=10))
                 st.plotly_chart(style_fig(fc, height=440, title="일별 수익률 상관관계"), width="stretch")
+
+            # --- 프리셋 종목 수급 프록시 비교 (버튼 뒤에서만 조회해 속도 유지) ---
+            st.markdown("#### 프리셋 종목 수급 프록시 비교")
+            st.markdown('<p class="section-note">위 주식들의 자금흐름 방향을 한 표로 비교합니다. '
+                        '실제 외국인·기관 수급이 아니라 가격·거래량에서 추정한 프록시'
+                        '(CMF·OBV·MFI 합산 -5~+5점)입니다.</p>', unsafe_allow_html=True)
+            flow_targets = left_list[:10]
+            if len(left_list) > 10:
+                st.caption("종목이 많아 앞의 10개만 조회합니다.")
+            if st.button("프리셋 종목 수급 프록시 조회", key="t2_flow_run"):
+                flow_start = pd.Timestamp.now() - pd.Timedelta(days=180)
+                with st.spinner("종목별 거래량 데이터 조회 중... (병렬 조회)"):
+                    with ThreadPoolExecutor(max_workers=8) as ex:
+                        ffuts = {ex.submit(fetch_data, a, flow_start): a for a in flow_targets}
+                        flow_dfs = {}
+                        for fut in as_completed(ffuts):
+                            try:
+                                d = fut.result()
+                            except Exception:
+                                d = None
+                            if d is not None and not d.empty:
+                                flow_dfs[ffuts[fut]] = d
+                st.session_state["t2_flow_result"] = (
+                    tuple(flow_targets), flow_proxy_table(flow_dfs),
+                    [a for a in flow_targets if a not in flow_dfs], now_kst_str())
+            flow_saved = st.session_state.get("t2_flow_result")
+            if flow_saved and flow_saved[0] == tuple(flow_targets):
+                _, flow_table, flow_failed, flow_at = flow_saved
+                if flow_table.empty:
+                    st.warning("수급 프록시를 계산할 거래량 데이터가 없습니다. "
+                               "(지수·매크로 지표는 거래량이 없습니다)")
+                else:
+                    st.dataframe(flow_table.round(2), width="stretch", hide_index=True)
+                    top_f, bot_f = flow_table.iloc[0], flow_table.iloc[-1]
+                    st.markdown(
+                        f'<div class="insight">프록시 기준 자금 유입이 가장 강한 쪽은 '
+                        f'<b>{top_f["종목"]}</b>({top_f["판정"]}, {top_f["수급점수(-5~+5)"]:+.0f}점), '
+                        f'가장 약한 쪽은 <b>{bot_f["종목"]}</b>({bot_f["판정"]}, '
+                        f'{bot_f["수급점수(-5~+5)"]:+.0f}점)입니다. '
+                        '매크로 방향과 수급이 같은 쪽을 가리키는지 위 차트와 함께 보세요.</div>',
+                        unsafe_allow_html=True)
+                    download_csv(flow_table, "📥 수급 프록시 비교 CSV", "preset_flow_proxy.csv")
+                if flow_failed:
+                    st.caption("조회 실패로 제외된 종목: " + ", ".join(flow_failed))
+                st.caption(f"조회 시각 {flow_at} KST · 출처: Yahoo Finance 가격·거래량 (프록시 계산)")
 
     st.markdown("---")
     st.markdown("### 단일 지표 절대값 듀얼 축 비교")
