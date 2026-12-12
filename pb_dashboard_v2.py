@@ -1416,6 +1416,31 @@ def _statement_value(df, labels):
         pass
     return np.nan
 
+def valuation_display_frame(vdf: pd.DataFrame) -> pd.DataFrame:
+    """밸류에이션 표 표시용 프레임. 숫자 열에 None·문자열이 섞여 들어와도
+    숫자로 강제 변환해 결측(NaN)으로 만들고, 화면에서는 Styler의
+    na_rep="—"로 표시한다. 라이브에서 결측이 문자열 "None"으로 보이던
+    문제(2026-12-12 검증) 방지 — 데이터 자체는 NaN으로 유지해 CSV·
+    산점도·중앙값 계산에 영향이 없다."""
+    disp = vdf.set_index("종목명").drop(columns=["대상여부"], errors="ignore").copy()
+    for col in disp.columns:
+        if col == "데이터 출처":
+            continue
+        disp[col] = pd.to_numeric(disp[col], errors="coerce")
+    return disp.round(2)
+
+# 탭4 자산군 프리셋: 이름 -> {자산: 목표비중(%)}. 과거 백테스트용 출발점일
+# 뿐이며 추천 배분이 아니다(화면에 명시).
+PORTFOLIO_PRESETS = {
+    "직접 입력": {},
+    "미국 성장 (QQQ 중심)": {"QQQ": 50, "SPY": 30, "GLD": 10, "TLT": 10},
+    "60/40 (주식·채권)": {"SPY": 60, "BND": 40},
+    "올웨더 (레이 달리오)": {"SPY": 30, "TLT": 40, "IEF": 15, "GLD": 7.5, "DBC": 7.5},
+    "한국+미국 분산": {"삼성전자": 20, "SK하이닉스": 10, "SPY": 35, "QQQ": 25, "GLD": 10},
+    "배당 중심": {"SCHD": 40, "JEPI": 25, "SPY": 20, "TLT": 15},
+}
+
+
 def _fx_quote(currency):
     """종목 통화 -> Yahoo 환율 티커와 역수 여부. (ticker, invert) 또는 None.
 
@@ -2423,10 +2448,12 @@ with tab3:
                     st.markdown(f'<div class="insight"><b>{t_a}</b> — ' + " · ".join(parts) + "</div>",
                                 unsafe_allow_html=True)
                 st.dataframe(
-                    vdf.set_index("종목명").drop(columns=["대상여부"]).round(2).style
-                    .background_gradient(subset=["ROE(%)", "영업이익률(%)"], cmap="Greens"),
+                    valuation_display_frame(vdf).style
+                    .background_gradient(subset=["ROE(%)", "영업이익률(%)"], cmap="Greens")
+                    .format(na_rep="—", precision=2),
                     width="stretch",
                 )
+                st.caption("— 표시는 조회 불가·오값으로 제외된 결측입니다 (0이 아닙니다).")
                 # PER x ROE 산점도: 양수 Fwd PER만 (음수=적자를 '싼 종목'으로 그리지 않음)
                 sdf = vdf.dropna(subset=["Fwd PER", "ROE(%)"]).copy()
                 sdf = sdf[sdf["Fwd PER"] > 0]
@@ -2451,7 +2478,16 @@ with tab4:
     st.markdown('<p class="section-note">상관관계, 누적 성과, 낙폭, 그리고 벤치마크(SPY) 대비 성과를 함께 봅니다. 월간 리밸런싱 시뮬레이션도 지원합니다.</p>', unsafe_allow_html=True)
     ct4_1, ct4_2 = st.columns([1, 4])
     with ct4_1:
+        preset_name = st.selectbox("자산군 프리셋", list(PORTFOLIO_PRESETS.keys()),
+                                   key="t4_preset",
+                                   help="프리셋은 과거 백테스트의 출발점일 뿐 추천 배분이 아닙니다.")
+        preset_weights = PORTFOLIO_PRESETS[preset_name]
         pt = st.text_input("분석 자산 (쉼표 구분)", "QQQ, SPY, AAPL, MSFT, GLD", key="t4_t")
+        if preset_weights:
+            pt = ", ".join(preset_weights.keys())
+            st.caption("프리셋 적용 중: " + " · ".join(
+                f"{a} {w:g}%" for a, w in preset_weights.items())
+                + " (직접 입력으로 바꾸려면 프리셋을 '직접 입력'으로)")
         pp = st.slider("백테스트 기간 (일)", 30, 3650, 1095, key="t4_p")
         ps = pd.Timestamp.now() - pd.Timedelta(days=pp)
         rebalance = st.selectbox("리밸런싱", ["없음 (Buy & Hold)", "월간", "분기"], index=1, key="t4_reb")
@@ -2471,12 +2507,16 @@ with tab4:
                 st.plotly_chart(style_fig(fc, height=460), width="stretch")
 
                 st.subheader("성과 시뮬레이터")
-                sa = st.multiselect("편입 자산", options=list(df_m.columns), default=list(df_m.columns)[:3], key="t4_sa")
+                sa = st.multiselect("편입 자산", options=list(df_m.columns),
+                                    default=list(df_m.columns) if preset_weights else list(df_m.columns)[:3],
+                                    key=f"t4_sa_{preset_name}")
                 if sa:
                     cl = st.columns(len(sa)); wi = []
                     for i, a in enumerate(sa):
                         with cl[i]:
-                            wi.append(st.number_input(f"{a} 비중", 0.0, value=10.0, key=f"w_{a}"))
+                            wi.append(st.number_input(f"{a} 비중", 0.0,
+                                                      value=float(preset_weights.get(a, 10.0)),
+                                                      key=f"w_{preset_name}_{a}"))
                     tw = sum(wi)
                     if tw > 0:
                         nw = np.array([w / tw for w in wi])
