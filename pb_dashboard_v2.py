@@ -244,6 +244,17 @@ KR_CODE_MAP = {
     "한화에어로스페이스": "012450.KS", "HD현대중공업": "329180.KS",
     "POSCO홀딩스": "005490.KS", "삼성전기": "009150.KS", "LG화학": "051910.KS",
     "S-Oil": "010950.KS", "삼성생명": "032830.KS",
+    # 테마 피어(THEME_MAP) 한국 종목: 맵에 없으면 KRX 목록 조회가 막힌
+    # 클라우드에서 한글명이 그대로 야후에 넘어가 조회가 실패한다.
+    # 한미반도체가 밸류에이션 표에서 계속 제외되던(8/9) 원인이 이것이었다.
+    # 아래 코드는 2026-12-12 야후 차트 API 실조회로 거래소·통화까지 확인함.
+    "한미반도체": "042700.KS", "알테오젠": "196170.KQ", "유한양행": "000100.KS",
+    "신한지주": "055550.KS", "하나금융지주": "086790.KS", "메리츠금융지주": "138040.KS",
+    "현대모비스": "012330.KS", "삼성SDI": "006400.KS", "포스코퓨처엠": "003670.KS",
+    "에코프로비엠": "247540.KQ", "한화오션": "042660.KS", "삼성중공업": "010140.KS",
+    "고려아연": "010130.KS", "크래프톤": "259960.KS", "엔씨소프트": "036570.KS",
+    "넷마블": "251270.KS", "이마트": "139480.KS", "신세계": "004170.KS",
+    "현대백화점": "069960.KS",
 }
 
 def get_yf_ticker(name_or_ticker: str) -> str:
@@ -1637,7 +1648,19 @@ def fetch_fundamentals(names: tuple, target: str):
                 failed.append(n)
             else:
                 rows[n] = r
-    return [rows[n] for n in names if n in rows], [n for n in names if n in failed]
+    # 야후 info 조회는 간헐적으로 빈 응답을 준다. 실패 종목만 한 번 더
+    # 순차 재시도해 성공률을 올린다(전부 성공하면 추가 시간 없음).
+    still_failed = []
+    for n in failed:
+        try:
+            r = _fetch_one_fundamental(n, n == target)
+        except Exception:
+            r = None
+        if r is None:
+            still_failed.append(n)
+        else:
+            rows[n] = r
+    return [rows[n] for n in names if n in rows], [n for n in names if n in still_failed]
 
 # 매크로 레짐 팩터 정의: (라벨, MACRO_DICT 키 또는 '구리/금', sign, weight)
 REGIME_FACTORS = [
