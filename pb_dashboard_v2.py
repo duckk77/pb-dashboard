@@ -2402,30 +2402,72 @@ DAILY_INDEX = [
     ("WTI 현물", "WTI 원유 현물"), ("금 선물", "금 선물 (Gold)"),
     ("미국 10년물", "미국 10년물 국채금리"),
 ]
+# 매크로 버킷 민감도용: 화면 라벨 -> MACRO_DICT 키
+DAILY_BUCKET_MACRO = {"미국 10년물 금리": "미국 10년물 국채금리",
+                      "달러 인덱스": "달러 인덱스 (DXY)",
+                      "VIX": "VIX (공포지수)", "WTI 선물": "WTI 원유 선물",
+                      "반도체 SOX": "필라델피아 반도체 지수"}
 
-def _daily_close_frame(names, start_date):
-    """데일리 전용 종가표: fetch_multi와 달리 ffill을 하지 않는다.
-    거래일 달력이 다른 자산(한국 Dec 11 vs 미국 Dec 10)을 outer join 뒤 ffill하면
-    미국 지수의 마지막 행이 전일 값으로 채워져 전일 대비 변화율이 +0.00%로 나왔다.
-    ffill 없이 합치면 daily_index_rows가 종목별 dropna로 각자의 실제 최근 2거래일을
-    비교한다. 조회 실패 자산은 열 자체가 없어 실패 목록에 잡힌다."""
-    names = list(dict.fromkeys(names))
-    fetched = {}
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = {ex.submit(fetch_data, a, start_date): a for a in names}
-        for fut in as_completed(futs):
-            try:
-                d = fut.result()
-            except Exception:
-                d = None
-            if d is not None and not d.empty and "Close" in d.columns:
-                fetched[futs[fut]] = d["Close"]
+def daily_prefetch_plan():
+    """데일리 조회 계획: 이름 -> 필요한 최대 기간(일).
+
+    예전에는 지수(30일)·레짐(730일)·유니버스(3년)·버킷 매크로(3년)·
+    벤치마크(3년)를 단계마다 따로 병렬 조회해, 단계가 끝날 때까지
+    다음 단계가 기다렸고 같은 자산(VIX·DXY·10년물 등)을 기간만 바꿔
+    두 번씩 받았다. 이름별로 가장 긴 기간 한 번만 받아 각 단계에서
+    잘라 쓰면 중복 다운로드가 사라지고 전부 한 번에 병렬 조회된다."""
+    plan = {}
+    def _need(name, days):
+        if days > plan.get(name, 0):
+            plan[name] = days
+    for _, name in DAILY_INDEX:
+        _need(name, 30)
+    for _, macro_key, _, _ in REGIME_FACTORS:
+        if macro_key != "구리/금":
+            _need(macro_key, 730)
+    _need("구리 선물 (Copper)", 730)
+    for name in DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR:
+        _need(name, 3 * 365)
+    for macro_key in DAILY_BUCKET_MACRO.values():
+        _need(macro_key, 3 * 365)
+    for name in ("^GSPC", "^KS11"):
+        _need(name, 3 * 365)
+    return plan
+
+def _slice_days(df, days, now=None):
+    """긴 기간으로 받아 둔 프레임을 최근 days일치로 자른다."""
+    if df is None or (hasattr(df, "empty") and df.empty):
+        return df
+    base = now if now is not None else pd.Timestamp.now()
+    start = (base - pd.Timedelta(days=days)).normalize()
+    return df.loc[df.index >= start]
+
+def _close_frame_from(fetched, names, days=None, now=None):
+    """미리 받아 둔 {이름: OHLCV}에서 ffill 없는 종가표를 만든다.
+    fetch_multi와 달리 ffill을 하지 않는 규칙(거래일 달력이 다른 자산을 ffill하면
+    전일 대비가 +0.00%로 나오는 문제 방지)."""
     out = pd.DataFrame()
-    for a in names:
-        if a in fetched:
-            s = fetched[a].rename(a)
-            out = s.to_frame() if out.empty else out.join(s, how="outer")
+    for name in dict.fromkeys(names):
+        d = fetched.get(name)
+        if d is None or d.empty or "Close" not in d.columns:
+            continue
+        s = d["Close"]
+        if days is not None:
+            s = _slice_days(s, days, now=now)
+        if s.empty:
+            continue
+        s = s.rename(name)
+        out = s.to_frame() if out.empty else out.join(s, how="outer")
     return out.sort_index() if not out.empty else out
+
+def _fetch_daily_info(name):
+    """추천 점수용 밸류에이션 info 1종목. 가격 조회와 독립이라
+    프리페치 풀에서 가격과 동시에 돌린다."""
+    try:
+        info = yf.Ticker(get_yf_ticker(name)).info or {}
+        return screener_row_from_info(name, info)
+    except Exception:
+        return None
 
 def _daily_price_retry(name, start_date):
     """데일리 가격 재시도 1회: fetch_data 캐시/FDR 경로를 우회해 야후에서 직접 받는다.
@@ -2461,10 +2503,39 @@ def fetch_daily_briefing():
     if yf is None:
         out["failed"].append("yfinance 미설치")
         return out
+    _t0 = time.time()
+    universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    # 0) 프리페치: 지수·레짐·유니버스·버킷 매크로·벤치마크 가격과
+    #    종목 info를 이름별 최장 기간 한 번씩, 한 풀에서 동시에 받는다.
+    #    단계마다 풀을 따로 돌리면 단계 수만큼 대기가 쌓이고 같은 자산을
+    #    기간만 바꿔 중복 다운로드했다(데일리 첫 조회 2분 요인).
+    fetched, info_prefetch = {}, {}
+    try:
+        _now = pd.Timestamp.now()
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            futs = {}
+            for _name, _days in daily_prefetch_plan().items():
+                futs[ex.submit(fetch_data, _name,
+                               _now - pd.Timedelta(days=_days))] = ("price", _name)
+            for _name in universe:
+                futs[ex.submit(_fetch_daily_info, _name)] = ("info", _name)
+            for fut in as_completed(futs):
+                _kind, _name = futs[fut]
+                try:
+                    _res = fut.result()
+                except Exception:
+                    _res = None
+                if _kind == "price":
+                    if _res is not None and not _res.empty and "Close" in _res.columns:
+                        fetched[_name] = _res
+                else:
+                    info_prefetch[_name] = _res
+    except Exception:
+        pass  # 개별 실패는 아래 단계에서 failed로 드러난다
     # 1) 지수 한눈에 (최근 30일) — ffill 없는 종가표로 전일 대비를 정확히 계산
     try:
         idx_names = [n for _, n in DAILY_INDEX]
-        idx_df = _daily_close_frame(idx_names, pd.Timestamp.now() - pd.Timedelta(days=30))
+        idx_df = _close_frame_from(fetched, idx_names, days=30)
         if not idx_df.empty:
             rows = daily_index_rows(idx_df)
             label_map = {n: lab for lab, n in DAILY_INDEX}
@@ -2474,20 +2545,14 @@ def fetch_daily_briefing():
             out["index_asof"] = frame_asof_label(idx_df)
     except Exception:
         out["failed"].append("지수 조회 실패")
-    # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (730일)
+    # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (730일, 프리페치 재사용)
     try:
-        regime_start = pd.Timestamp.now() - pd.Timedelta(days=730)
         fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 선물 (Copper)"]
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(fetch_data, mk, regime_start): mk for mk in fetch_keys}
-            series_by_key = {}
-            for fut in as_completed(futs):
-                try:
-                    d = fut.result()
-                except Exception:
-                    d = None
-                if d is not None and not d.empty:
-                    series_by_key[futs[fut]] = d["Close"]
+        series_by_key = {}
+        for mk in fetch_keys:
+            d = fetched.get(mk)
+            if d is not None and not d.empty:
+                series_by_key[mk] = _slice_days(d["Close"], 730)
         factor_series = {}
         for label, macro_key, sign, weight in REGIME_FACTORS:
             if macro_key == "구리/금":
@@ -2512,24 +2577,11 @@ def fetch_daily_briefing():
                                  for _, r in top.iterrows()]
     except Exception:
         out["failed"].append("레짐 계산 실패")
-    # 3) 추천 종목: 가격(120일) + 수급 + info 병렬 조회
-    universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    # 3) 추천 종목: 프리페치한 3년치 가격(최근 120일 슬라이스) + 수급 + info
     ohlcv3y = {}
     try:
         start120 = pd.Timestamp.now() - pd.Timedelta(days=120)
-        # 유니버스 3년치를 한 번만 받아 추천(최근 120일)과 버킷 백테스트(3년)에
-        # 함께 쓴다. 예전에는 120일치를 받고 뒤에서 3년치를 또 받아 같은 종목
-        # 30개를 두 번 다운로드했다(데일리 첫 조회가 2분 넘게 걸리던 요인).
-        start3y = pd.Timestamp.now() - pd.Timedelta(days=3 * 365)
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(fetch_data, n, start3y): n for n in universe}
-            for fut in as_completed(futs):
-                try:
-                    d = fut.result()
-                except Exception:
-                    d = None
-                if d is not None and not d.empty and "Close" in d.columns:
-                    ohlcv3y[futs[fut]] = d
+        ohlcv3y = {n: fetched[n] for n in universe if n in fetched}
         prices = pd.DataFrame()
         for n in universe:
             d = ohlcv3y.get(n)
@@ -2554,7 +2606,10 @@ def fetch_daily_briefing():
                         prices = prices.join(s, how="outer") if not prices.empty else s.to_frame()
             prices = prices.sort_index()
 
-        def _flow_and_info(name):
+        # 수급은 받아 둔 가격으로 로컬 계산, info는 프리페치 결과 재사용.
+        # 가격 조회가 실패한 종목만 120일치를 따로 받아 수급을 계산한다.
+        flow_by, info_by = {}, dict(info_prefetch)
+        for name in universe:
             try:
                 d3 = ohlcv3y.get(name)
                 df = (d3.loc[d3.index >= start120.normalize()]
@@ -2562,23 +2617,7 @@ def fetch_daily_briefing():
                 summ, _ = flow_indicators(df) if df is not None else ({}, pd.DataFrame())
             except Exception:
                 summ = {}
-            try:
-                info = yf.Ticker(get_yf_ticker(name)).info or {}
-                row = screener_row_from_info(name, info)
-            except Exception:
-                row = None
-            return name, summ, row
-
-        flow_by, info_by = {}, {}
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(_flow_and_info, n): n for n in universe}
-            for fut in as_completed(futs):
-                try:
-                    n, summ, row = fut.result()
-                except Exception:
-                    continue
-                flow_by[n] = summ
-                info_by[n] = row
+            flow_by[name] = summ
         picks = []
         for name in universe:
             if name not in prices.columns:
@@ -2630,27 +2669,16 @@ def fetch_daily_briefing():
         prices = locals().get("prices", pd.DataFrame())
         # ohlcv3y는 추천 단계에서 이미 받아 둔 3년치를 재사용한다(중복 조회 제거).
         ohlcv3y = locals().get("ohlcv3y", {})
-        start3y = pd.Timestamp.now() - pd.Timedelta(days=3 * 365)
-        macro_keys = {"미국 10년물 금리": "미국 10년물 국채금리",
-                      "달러 인덱스": "달러 인덱스 (DXY)",
-                      "VIX": "VIX (공포지수)", "WTI 선물": "WTI 원유 선물",
-                      "반도체 SOX": "필라델피아 반도체 지수"}
         macro3y, macro_today = {}, {}
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(fetch_data, mk, start3y): lab
-                    for lab, mk in macro_keys.items()}
-            for fut in as_completed(futs):
-                try:
-                    d = fut.result()
-                except Exception:
-                    d = None
-                if d is not None and not d.empty and "Close" in d.columns:
-                    macro3y[futs[fut]] = pd.Series(d["Close"]).dropna()
-                    macro_today[futs[fut]] = macro3y[futs[fut]]
+        for lab, mk in DAILY_BUCKET_MACRO.items():
+            d = fetched.get(mk)
+            if d is not None and not d.empty and "Close" in d.columns:
+                macro3y[lab] = pd.Series(d["Close"]).dropna()
+                macro_today[lab] = macro3y[lab]
         # 벤치마크: S&P500 50% + KOSPI 50% (정규화 후 평균)
         bench = None
         try:
-            b_frame = _daily_close_frame(["^GSPC", "^KS11"], start3y)
+            b_frame = _close_frame_from(fetched, ["^GSPC", "^KS11"])
             if "^GSPC" in b_frame.columns and "^KS11" in b_frame.columns:
                 bu = (b_frame["^GSPC"] / b_frame["^GSPC"].dropna().iloc[0]).rename("us")
                 bk = (b_frame["^KS11"] / b_frame["^KS11"].dropna().iloc[0]).rename("kr")
@@ -2707,6 +2735,7 @@ def fetch_daily_briefing():
             out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": bt}
     except Exception:
         out["failed"].append("추천 버킷 계산 실패")
+    out["elapsed_sec"] = round(time.time() - _t0, 1)
     return out
 
 # ============================================================
@@ -3979,8 +4008,10 @@ with tab9:
     else:
         with st.spinner("데일리 자료 조회 중... (지수·레짐·추천 종목 병렬 조회)"):
             brief = fetch_daily_briefing()
+        _elapsed = brief.get("elapsed_sec")
         st.caption(f"조회 시각 {brief['fetched_at']} KST · 지수 {brief.get('index_asof', '기준일 미상')} · "
-                   "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
+                   + (f"조회 소요 {_elapsed:.0f}초(1시간 캐시) · " if _elapsed else "")
+                   + "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         # 1) 오늘 시장 한눈에
         st.markdown("#### 오늘 시장 한눈에")
         if brief["index_rows"].empty:
