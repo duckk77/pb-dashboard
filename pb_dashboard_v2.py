@@ -2020,6 +2020,139 @@ def fetch_naver_fundamental(name, is_target, base_row=None):
     return merged
 
 
+# ---------- 네이버 투자자별 매매동향 (한국 종목 실데이터 수급) ----------
+# m.stock.naver.com/api/stock/{code}/trend: 최근 10거래일 외국인·기관·
+# 개인 순매수 주식수와 외국인 보유율. 2026-12-13 이 VM(해외)에서
+# 삼성전자·SK하이닉스·NAVER 응답 200·실값 확인. 프록시가 아니라
+# 네이버가 집계한 실제 투자자별 순매수이며, 화면에 출처를 명시한다.
+# 순매수 금액은 주식수 x 그날 종가로 추정한 값이라 "추정"으로 표기한다.
+def parse_naver_investor_trend(payload):
+    """trend 응답(list, 최신순) -> 날짜 오름차순 DataFrame. 형식이
+    다르면 빈 DataFrame."""
+    if not isinstance(payload, list) or not payload:
+        return pd.DataFrame()
+    rows = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        date = pd.to_datetime(str(item.get("bizdate") or ""),
+                              format="%Y%m%d", errors="coerce")
+        if pd.isna(date):
+            continue
+        rows.append({
+            "날짜": date,
+            "외국인순매수(주)": _naver_num(item.get("foreignerPureBuyQuant")),
+            "기관순매수(주)": _naver_num(item.get("organPureBuyQuant")),
+            "개인순매수(주)": _naver_num(item.get("individualPureBuyQuant")),
+            "외국인보유율(%)": _naver_num(item.get("foreignerHoldRatio")),
+            "종가(원)": _naver_num(item.get("closePrice")),
+        })
+    if not rows:
+        return pd.DataFrame()
+    return (pd.DataFrame(rows).drop_duplicates("날짜")
+            .sort_values("날짜").reset_index(drop=True))
+
+
+def investor_flow_summary(name, payload):
+    """종목 1개의 투자자 수급 요약 행. 데이터가 없으면 None.
+    금액(억원)은 순매수 주식수 x 그날 종가의 합으로 추정한 값이다."""
+    df = parse_naver_investor_trend(payload)
+    if df.empty:
+        return None
+    def _amt(col, days):
+        part = df.tail(days)
+        vals = part[col] * part["종가(원)"] / 1e8
+        return float(vals.sum()) if vals.notna().any() else np.nan
+    def _shares(col, days):
+        vals = df.tail(days)[col]
+        return float(vals.sum()) if vals.notna().any() else np.nan
+    # 외국인 연속 순매수/순매도 일수 (최신일부터 같은 부호가 이어지는 구간)
+    streak, streak_sign = 0, 0
+    for v in reversed(df["외국인순매수(주)"].tolist()):
+        if v is None or (isinstance(v, float) and np.isnan(v)) or v == 0:
+            break
+        sign = 1 if v > 0 else -1
+        if streak_sign == 0:
+            streak_sign = sign
+        if sign != streak_sign:
+            break
+        streak += 1
+    f5 = _amt("외국인순매수(주)", 5)
+    o5 = _amt("기관순매수(주)", 5)
+    if not np.isnan(f5) and not np.isnan(o5):
+        if f5 > 0 and o5 > 0:
+            verdict = "외국인·기관 동반 순매수"
+        elif f5 < 0 and o5 < 0:
+            verdict = "외국인·기관 동반 순매도"
+        else:
+            verdict = "외국인·기관 엇갈림"
+    else:
+        verdict = "판정 불가"
+    latest = df.iloc[-1]
+    return {
+        "종목": name,
+        "기준일": asof_short(latest["날짜"]),
+        "판정(최근5일)": verdict,
+        "외국인 5일 추정금액(억원)": f5,
+        "기관 5일 추정금액(억원)": o5,
+        "개인 5일 추정금액(억원)": _amt("개인순매수(주)", 5),
+        "외국인 10일 추정금액(억원)": _amt("외국인순매수(주)", 10),
+        "기관 10일 추정금액(억원)": _amt("기관순매수(주)", 10),
+        "외국인 최근일 순매수(주)": _shares("외국인순매수(주)", 1),
+        "외국인 연속": (f"{streak}일 연속 순매수" if streak_sign > 0
+                       else f"{streak}일 연속 순매도" if streak_sign < 0
+                       else "—"),
+        "외국인보유율(%)": float(latest["외국인보유율(%)"])
+        if not pd.isna(latest["외국인보유율(%)"]) else np.nan,
+        "종가(원)": float(latest["종가(원)"])
+        if not pd.isna(latest["종가(원)"]) else np.nan,
+        "조회일수": int(len(df)),
+    }
+
+
+def investor_flow_table(rows):
+    """요약 행 목록 -> 외국인 5일 추정금액 내림차순 표."""
+    rows = [r for r in (rows or []) if r]
+    if not rows:
+        return pd.DataFrame()
+    return (pd.DataFrame(rows)
+            .sort_values("외국인 5일 추정금액(억원)", ascending=False,
+                         na_position="last")
+            .reset_index(drop=True))
+
+
+def fetch_naver_investor_flow(name):
+    """한국 종목 1개 투자자별 매매동향 요약. 한국 종목이 아니거나
+    조회 실패면 None(값을 지어내지 않는다)."""
+    code = kr_stock_code(name)
+    if not code:
+        return None
+    payload = _naver_get_json(
+        f"https://m.stock.naver.com/api/stock/{code}/trend")
+    return investor_flow_summary(name, payload)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_investor_flows(names: tuple):
+    """한국 종목들의 투자자 수급 병렬 조회(1시간 캐시).
+    반환: (표, 실패 종목 목록)."""
+    rows, failed = {}, []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = {ex.submit(fetch_naver_investor_flow, n): n for n in names}
+        for fut in as_completed(futs):
+            n = futs[fut]
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r is None:
+                failed.append(n)
+            else:
+                rows[n] = r
+    return (investor_flow_table([rows[n] for n in names if n in rows]),
+            [n for n in names if n in failed])
+
+
 # 스크리너(탭6) 한국 종목 네이버 보완: 밸류에이션 행(네이버) -> 스크리너 행.
 # EV/EBITDA·이익성장률은 네이버에서 가져오지 않으므로 결측(NaN)으로 둔다
 # (없는 값을 지어내지 않는다). Fwd PER이 없으면 TTM PER로 대신 채우지 않는다
@@ -2902,6 +3035,55 @@ with tab2:
                 if flow_failed:
                     st.caption("조회 실패로 제외된 종목: " + ", ".join(flow_failed))
                 st.caption(f"조회 시각 {flow_at} KST · 종목별 기준일은 표의 기준일 열 · 출처: Yahoo Finance 가격·거래량 (프록시 계산)")
+
+            # --- 한국 종목 투자자별 실데이터 수급 (네이버, 프록시와 병기) ---
+            st.markdown("#### 한국 종목 투자자별 수급 (실데이터)")
+            st.markdown('<p class="section-note">위 프록시와 달리, 네이버 금융이 집계한 '
+                        '외국인·기관·개인 순매수 실데이터입니다(최근 10거래일). '
+                        '금액은 순매수 주식수 × 그날 종가로 추정한 값이라 실제 체결금액과 '
+                        '다를 수 있습니다. 미국 종목은 해당 데이터가 없어 제외됩니다.</p>',
+                        unsafe_allow_html=True)
+            kr_flow_targets = [a for a in flow_targets if kr_stock_code(a)]
+            if not kr_flow_targets:
+                st.caption("프리셋에 한국 종목이 없어 표시할 실데이터 수급이 없습니다. "
+                           "한국 종목을 포함한 프리셋을 골라 보세요.")
+            elif st.button("투자자별 수급 조회 (네이버 금융)", key="t2_investor_run"):
+                with st.spinner("네이버 금융 투자자별 매매동향 조회 중..."):
+                    inv_table, inv_failed = fetch_investor_flows(
+                        tuple(kr_flow_targets))
+                st.session_state["t2_investor_result"] = (
+                    tuple(kr_flow_targets), inv_table, inv_failed,
+                    now_kst_str())
+            inv_saved = st.session_state.get("t2_investor_result")
+            if kr_flow_targets and inv_saved and \
+                    inv_saved[0] == tuple(kr_flow_targets):
+                _, inv_table, inv_failed, inv_at = inv_saved
+                if inv_table.empty:
+                    st.warning("투자자별 수급을 조회하지 못했습니다. "
+                               "잠시 뒤 다시 눌러 보세요.")
+                else:
+                    st.dataframe(inv_table.round(1), width="stretch",
+                                 hide_index=True)
+                    top_i, bot_i = inv_table.iloc[0], inv_table.iloc[-1]
+                    if len(inv_table) == 1:
+                        inv_msg = (f'<b>{top_i["종목"]}</b> 최근 5일 외국인 추정 순매수 '
+                                   f'{top_i["외국인 5일 추정금액(억원)"]:+,.0f}억원, '
+                                   f'{top_i["판정(최근5일)"]}입니다.')
+                    else:
+                        inv_msg = (f'최근 5일 외국인 추정 순매수가 가장 큰 쪽은 '
+                                   f'<b>{top_i["종목"]}</b>({top_i["외국인 5일 추정금액(억원)"]:+,.0f}억원, '
+                                   f'{top_i["판정(최근5일)"]}), 가장 작은 쪽은 '
+                                   f'<b>{bot_i["종목"]}</b>({bot_i["외국인 5일 추정금액(억원)"]:+,.0f}억원, '
+                                   f'{bot_i["판정(최근5일)"]})입니다.')
+                    st.markdown(
+                        f'<div class="insight">{inv_msg} 위 프록시 점수와 방향이 같은지 '
+                        '함께 보세요.</div>', unsafe_allow_html=True)
+                    download_csv(inv_table, "📥 투자자별 수급 CSV",
+                                 "investor_flow_naver.csv")
+                if inv_failed:
+                    st.caption("조회 실패로 제외된 종목: " + ", ".join(inv_failed))
+                st.caption(f"조회 시각 {inv_at} KST · 종목별 기준일은 표의 기준일 열 · "
+                           "출처: 네이버 금융 투자자별 매매동향 (금액은 종가 기준 추정)")
 
     st.markdown("---")
     st.markdown("### 단일 지표 절대값 듀얼 축 비교")
