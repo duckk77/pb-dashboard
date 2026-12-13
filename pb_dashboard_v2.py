@@ -847,25 +847,33 @@ def macro_sensitivity(stock_prices: pd.Series, macro_series: dict,
     """
     transforms = transforms or {}
     stock_ret = pd.Series(stock_prices).pct_change()
+    y_all = stock_ret.to_numpy(dtype=float)
     rows = []
     for label, series in macro_series.items():
         s = pd.Series(series).dropna()
         if len(s) < 30:
             continue
         change = s.diff() if transforms.get(label) == "diff" else s.pct_change()
-        joined = pd.concat([stock_ret.rename("y"), change.rename("x")], axis=1).dropna()
-        if len(joined) < 30 or joined["x"].std() == 0:
+        # concat+dropna와 같은 정렬을 reindex로 한다(백테스트에서 수천 번 호출됨).
+        x_all = change.reindex(stock_ret.index).to_numpy(dtype=float)
+        ok = ~(np.isnan(x_all) | np.isnan(y_all))
+        x, y = x_all[ok], y_all[ok]
+        if len(x) < 30:
             continue
-        x, y = joined["x"].values, joined["y"].values
-        beta, alpha = np.polyfit(x, y, 1)
-        corr = float(np.corrcoef(x, y)[0, 1])
+        x_std = float(x.std(ddof=1))
+        if x_std == 0:
+            continue
+        xc, yc = x - x.mean(), y - y.mean()
+        beta = float((xc * yc).sum() / (xc * xc).sum())
+        corr = float((xc * yc).sum() / np.sqrt((xc * xc).sum() * (yc * yc).sum())) \
+            if (yc * yc).sum() > 0 else np.nan
         rows.append({
             "매크로": label,
             "베타": round(float(beta), 4),
             "상관계수": round(corr, 3),
             "R²": round(corr ** 2, 3),
-            "1σ 충격 시 예상수익률(%)": round(float(beta * joined["x"].std() * 100), 2),
-            "관측수": len(joined),
+            "1σ 충격 시 예상수익률(%)": round(float(beta * x_std * 100), 2),
+            "관측수": len(x),
         })
     return pd.DataFrame(rows).sort_values("R²", ascending=False).reset_index(drop=True) if rows else pd.DataFrame()
 
@@ -927,6 +935,59 @@ def flow_indicators(df: pd.DataFrame) -> tuple:
         "VWAP괴리(%)": float(last["VWAP괴리(%)"]) if not np.isnan(last["VWAP괴리(%)"]) else np.nan,
     }
     return summary, out
+
+def flow_summary_fast(df: pd.DataFrame) -> dict:
+    """flow_indicators의 요약 dict만 numpy로 계산한다(시계열 DataFrame 미생성).
+
+    버킷 백테스트는 월말마다 30종목의 요약만 필요한데, 전체 지표
+    시계열을 만들면 그게 데일리 조회 시간의 큰 몫이었다. 값은
+    flow_indicators 요약과 같아야 한다(단위 테스트로 대조)."""
+    if df is None or df.empty or "Close" not in df.columns or "Volume" not in df.columns:
+        return {}
+    close = df["Close"].to_numpy(dtype=float)
+    vol = np.nan_to_num(df["Volume"].to_numpy(dtype=float), nan=0.0)
+    high = df["High"].to_numpy(dtype=float) if "High" in df.columns else close
+    low = df["Low"].to_numpy(dtype=float) if "Low" in df.columns else close
+    n = len(close)
+    def _last_roll_sum(a, w):
+        return float(a[-w:].sum()) if n >= w else np.nan
+    # OBV 20일 변화: 최근 20일 sign(종가변화)*거래량 합과 같다
+    dclose = np.diff(close, prepend=close[0])
+    obv20 = float((np.sign(dclose) * vol)[-20:].sum()) if n > 21 else np.nan
+    avg_vol = float(vol[-20:].mean()) if n >= 1 else np.nan
+    tp = (high + low + close) / 3.0
+    dtp = np.diff(tp, prepend=np.nan)
+    raw = tp * vol
+    pos = _last_roll_sum(np.where(dtp > 0, raw, 0.0), 14)
+    neg = _last_roll_sum(np.where(dtp < 0, raw, 0.0), 14)
+    if np.isnan(pos) or np.isnan(neg):
+        mfi = np.nan
+    elif neg == 0 and pos > 0:
+        mfi = 100.0
+    elif pos == 0 and neg > 0:
+        mfi = 0.0
+    elif neg == 0 and pos == 0:
+        mfi = 50.0
+    else:
+        mfi = 100 - 100 / (1 + pos / neg)
+    rng = high - low
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mfv = np.where(rng != 0, ((close - low) - (high - close)) / np.where(rng == 0, 1, rng) * vol, np.nan)
+    vol20 = _last_roll_sum(vol, 20)
+    cmf = (_last_roll_sum(np.nan_to_num(mfv, nan=0.0), 20) / vol20
+           if vol20 and not np.isnan(vol20) else np.nan)
+    # mfv에 NaN이 섞인 구간은 원래 rolling sum도 NaN이다
+    if n >= 20 and np.isnan(mfv[-20:]).any():
+        cmf = np.nan
+    rvol = float(vol[-1] / (vol20 / 20)) if vol20 and not np.isnan(vol20) else np.nan
+    vwap = _last_roll_sum(raw, 20) / vol20 if vol20 and not np.isnan(vol20) else np.nan
+    return {
+        "OBV_20일변화(평균거래량배)": float(obv20 / avg_vol) if avg_vol and not np.isnan(obv20) else np.nan,
+        "MFI14": float(mfi) if not np.isnan(mfi) else np.nan,
+        "CMF20": float(cmf) if not np.isnan(cmf) else np.nan,
+        "RVOL": float(rvol) if not np.isnan(rvol) else np.nan,
+        "VWAP괴리(%)": float((close[-1] / vwap - 1) * 100) if vwap and not np.isnan(vwap) else np.nan,
+    }
 
 def flow_proxy_score(summary: dict) -> tuple:
     """수급 프록시 요약 -> (-5~+5 점수, 판정, 근거 문장).
@@ -1346,7 +1407,7 @@ def _bucket_score_window(bucket: str, window: pd.DataFrame,
         return bucket_technical_score(close)
     if bucket == "시황":
         try:
-            summ, _ = flow_indicators(window)
+            summ = flow_summary_fast(window)
         except Exception:
             summ = {}
         m = daily_pick_metrics(close, summ, None)
@@ -1396,20 +1457,29 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
     if len(month_ends) < 7:
         return None
     rets = prices.pct_change()
-    equity = pd.Series(dtype=float)
-    holdings_last, cur = [], 100.0
-    prev_date = prices.index[0]
+    equity_parts, holdings_last, cur = [], [], 100.0
+    # 정렬된 프레임과 위치 인덱스를 미리 준비해 월말마다 boolean 마스크
+    # (.loc[index <= 날짜])를 반복하지 않는다. 매크로 윈도우도 종목마다
+    # 다시 만들지 않고 월말에 한 번만 만든다(예전엔 종목 루프 안에 있었다).
+    frames = {k: ohlcv[k].sort_index() for k in names}
+    macro_frames = {lab: pd.Series(s).sort_index()
+                    for lab, s in (macro or {}).items()}
     for i, rdate in enumerate(month_ends[:-1]):
         window_end = rdate
+        mw = {}
+        if bucket == "매크로":
+            for lab, s in macro_frames.items():
+                pos = s.index.searchsorted(window_end, side="right")
+                mw[lab] = s.iloc[max(0, pos - 252):pos]
+        rs = None
+        if regime_scores is not None and not regime_scores.empty:
+            past = regime_scores.loc[regime_scores.index <= window_end]
+            rs = float(past.iloc[-1]) if len(past) else None
         scores = {}
         for k in names:
-            w = ohlcv[k].loc[ohlcv[k].index <= window_end].tail(252)
-            mw = {lab: s.loc[s.index <= window_end].tail(252)
-                  for lab, s in (macro or {}).items()}
-            rs = None
-            if regime_scores is not None and not regime_scores.empty:
-                past = regime_scores.loc[regime_scores.index <= window_end]
-                rs = float(past.iloc[-1]) if len(past) else None
+            f = frames[k]
+            pos = f.index.searchsorted(window_end, side="right")
+            w = f.iloc[max(0, pos - 252):pos]
             sc, _, _ = _bucket_score_window(bucket, w, mw, rs)
             scores[k] = sc
         top = sorted(scores, key=scores.get, reverse=True)[:n]
@@ -1421,10 +1491,10 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         # 종목별 결측일은 그날 보유 종목으로 가중치를 다시 나눈다
         w = seg.notna().div(seg.notna().sum(axis=1), axis=0).fillna(0)
         port_ret = (seg.fillna(0) * w).sum(axis=1)
-        for d, r in port_ret.items():
-            cur *= (1 + float(r))
-            equity.loc[d] = cur
-        prev_date = nxt
+        seg_equity = cur * (1 + port_ret).cumprod()
+        cur = float(seg_equity.iloc[-1])
+        equity_parts.append(seg_equity)
+    equity = pd.concat(equity_parts) if equity_parts else pd.Series(dtype=float)
     if equity.empty or len(equity) < 60:
         return None
     equity = equity.rename("버킷")
@@ -2460,9 +2530,20 @@ def _close_frame_from(fetched, names, days=None, now=None):
         out = s.to_frame() if out.empty else out.join(s, how="outer")
     return out.sort_index() if not out.empty else out
 
+def format_section_timings(timings: dict) -> str:
+    """데일리 구간별 소요시간 dict -> 캡션 한 줄. 없는 구간은 생략."""
+    labels = [("prefetch", "가격·info 조회"), ("index_regime", "지수·레짐"),
+              ("picks", "추천 계산"), ("buckets", "버킷·백테스트")]
+    parts = [f"{lab} {timings[key]:.0f}초" for key, lab in labels
+             if isinstance((timings or {}).get(key), (int, float))]
+    return " · ".join(parts)
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _fetch_daily_info(name):
     """추천 점수용 밸류에이션 info 1종목. 가격 조회와 독립이라
-    프리페치 풀에서 가격과 동시에 돌린다."""
+    프리페치 풀에서 가격과 동시에 돌린다. Fwd PER·ROE·배당은
+    천천히 변하므로 6시간 캐시해 데일리 재조회 때 info 30개를
+    다시 받지 않는다(화면 캡션에 캐시 기준 명시)."""
     try:
         info = yf.Ticker(get_yf_ticker(name)).info or {}
         return screener_row_from_info(name, info)
@@ -2504,6 +2585,7 @@ def fetch_daily_briefing():
         out["failed"].append("yfinance 미설치")
         return out
     _t0 = time.time()
+    _timings = {}
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
     # 0) 프리페치: 지수·레짐·유니버스·버킷 매크로·벤치마크 가격과
     #    종목 info를 이름별 최장 기간 한 번씩, 한 풀에서 동시에 받는다.
@@ -2512,7 +2594,7 @@ def fetch_daily_briefing():
     fetched, info_prefetch = {}, {}
     try:
         _now = pd.Timestamp.now()
-        with ThreadPoolExecutor(max_workers=12) as ex:
+        with ThreadPoolExecutor(max_workers=16) as ex:
             futs = {}
             for _name, _days in daily_prefetch_plan().items():
                 futs[ex.submit(fetch_data, _name,
@@ -2532,6 +2614,8 @@ def fetch_daily_briefing():
                     info_prefetch[_name] = _res
     except Exception:
         pass  # 개별 실패는 아래 단계에서 failed로 드러난다
+    _timings["prefetch"] = round(time.time() - _t0, 1)
+    _t_stage = time.time()
     # 1) 지수 한눈에 (최근 30일) — ffill 없는 종가표로 전일 대비를 정확히 계산
     try:
         idx_names = [n for _, n in DAILY_INDEX]
@@ -2577,6 +2661,8 @@ def fetch_daily_briefing():
                                  for _, r in top.iterrows()]
     except Exception:
         out["failed"].append("레짐 계산 실패")
+    _timings["index_regime"] = round(time.time() - _t_stage, 1)
+    _t_stage = time.time()
     # 3) 추천 종목: 프리페치한 3년치 가격(최근 120일 슬라이스) + 수급 + info
     ohlcv3y = {}
     try:
@@ -2658,6 +2744,8 @@ def fetch_daily_briefing():
             out["movers_up"], out["movers_down"] = daily_movers(chg)
     except Exception:
         out["failed"].append("추천 종목 조회 실패")
+    _timings["picks"] = round(time.time() - _t_stage, 1)
+    _t_stage = time.time()
     # 5) 추천 버킷 + 백테스트: 오늘의 버킷별 상위 종목과, 같은 규칙의
     #    과거 월간 리밸런싱 시뮬레이션. 3년치 OHLCV·매크로를 한 번에 받아
     #    1시간 캐시 안에서만 계산한다 (버튼 뒤에서만 실행).
@@ -2723,18 +2811,26 @@ def fetch_daily_briefing():
                 daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "미국", 3),
                 daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "한국", 3),
             ], ignore_index=True) if not bdf.empty else pd.DataFrame()
-            bt = None
-            try:
-                bt = bucket_backtest(ohlcv3y, macro3y, bucket_name,
-                                     regime_scores=None, benchmark=bench,
-                                     n=5, years=3)
-            except Exception:
-                bt = None
-            if bt is None:
-                out["failed"].append(f"{bucket_name} 버킷 백테스트 데이터 부족")
-            out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": bt}
+            out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": None}
+        # 백테스트 3개는 서로 독립이라 병렬로 돌린다(순차면 계산 시간이 그대로 쌓인다).
+        _bt_names = [b for b, v in out["buckets"].items() if not v["picks"].empty]
+        if _bt_names:
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                _futs = {ex.submit(bucket_backtest, ohlcv3y, macro3y, b,
+                                   None, bench, 5, 3): b for b in _bt_names}
+                for _fut in as_completed(_futs):
+                    _b = _futs[_fut]
+                    try:
+                        _bt = _fut.result()
+                    except Exception:
+                        _bt = None
+                    if _bt is None:
+                        out["failed"].append(f"{_b} 버킷 백테스트 데이터 부족")
+                    out["buckets"][_b]["backtest"] = _bt
     except Exception:
         out["failed"].append("추천 버킷 계산 실패")
+    _timings["buckets"] = round(time.time() - _t_stage, 1)
+    out["timings"] = _timings
     out["elapsed_sec"] = round(time.time() - _t0, 1)
     return out
 
@@ -4009,8 +4105,11 @@ with tab9:
         with st.spinner("데일리 자료 조회 중... (지수·레짐·추천 종목 병렬 조회)"):
             brief = fetch_daily_briefing()
         _elapsed = brief.get("elapsed_sec")
+        _timing_txt = format_section_timings(brief.get("timings", {}))
         st.caption(f"조회 시각 {brief['fetched_at']} KST · 지수 {brief.get('index_asof', '기준일 미상')} · "
                    + (f"조회 소요 {_elapsed:.0f}초(1시간 캐시) · " if _elapsed else "")
+                   + (f"구간별: {_timing_txt} · " if _timing_txt else "")
+                   + "밸류에이션 info는 최대 6시간 캐시 · "
                    + "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         # 1) 오늘 시장 한눈에
         st.markdown("#### 오늘 시장 한눈에")
