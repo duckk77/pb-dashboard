@@ -238,10 +238,62 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# --- 로그 스케일 토글 (2026-12-14 사용자 지시: 모든 차트에 버튼) ---
+# 양수 값만 있는 축에만 적용한다. 음수·0이 섞인 차트(수익률·상관·기여도·
+# 수급점수·낙폭 등)는 로그 축이 불가능하거나 왜곡되므로 토글 대신 사유를
+# 캡션으로 적는다. 사이드바 전역 토글을 바꾸면 차트별 토글이 전부 따라가고,
+# 그 뒤에는 차트별로 따로 켜고 끌 수 있다.
+LOG_TOGGLE_KEYS = [
+    "t1_price_log", "t2_multi_log", "t2_abs_log", "t3_price_log",
+    "t3_scatter_log", "t4_cum_log", "t4_frontier_log", "t5_price_log",
+    "t7_index_log", "t8_etf_log",
+    "t9_bt_log_0", "t9_bt_log_1", "t9_bt_log_2",
+]
+
+def log_scale_eligible(values):
+    """값이 전부 양수일 때만 True. NaN·무한대는 무시하고, 빈 입력은 False."""
+    try:
+        arr = np.asarray(list(values), dtype=float)
+    except (TypeError, ValueError):
+        return False
+    arr = arr[np.isfinite(arr)]
+    return len(arr) > 0 and bool((arr > 0).all())
+
+def apply_log_scale(fig, axis="y", rows=None, secondary_ys=None):
+    """fig의 지정 축을 로그 스케일로 바꾼다. rows/secondary_ys로 부분 적용 가능."""
+    update = fig.update_yaxes if axis == "y" else fig.update_xaxes
+    if rows is None and secondary_ys is None:
+        update(type="log")
+    else:
+        for row in (rows or [None]):
+            for sec in (secondary_ys or [None]):
+                kwargs = {"type": "log"}
+                if row is not None:
+                    kwargs["row"] = row
+                    kwargs["col"] = 1
+                if sec is not None:
+                    kwargs["secondary_y"] = sec
+                update(**kwargs)
+    return fig
+
+def log_toggle(key, label="📐 로그 스케일 (Y축)", disabled=False):
+    """차트 바로 위에 붙는 로그 토글 버튼. 기본값은 사이드바 전역 설정."""
+    help_txt = "같은 비율의 움직임이 같은 높이로 보이는 로그 축입니다. 양수 값인 축에만 적용됩니다."
+    if key in st.session_state:
+        return st.toggle(label, key=key, disabled=disabled, help=help_txt)
+    return st.toggle(label, value=False, key=key, disabled=disabled, help=help_txt)
+
 with st.sidebar:
     st.markdown("### ⚙️ 차트 공통 설정")
     freq_option = st.selectbox("데이터 주기", ["일봉", "주봉", "월봉", "연봉"], index=0)
-    use_log_scale = st.checkbox("Y축 로그 스케일", value=False)
+    use_log_scale = st.checkbox("로그 스케일 (모든 양수 차트)", value=False)
+    st.caption("이 스위치를 바꾸면 각 차트 위의 로그 토글이 전부 따라갑니다. "
+               "차트별로 따로 켜고 끌 수도 있습니다. 음수·0이 섞인 차트"
+               "(수익률·상관·낙폭 등)는 로그 축이 불가능해 사유를 캡션으로 적었습니다.")
+    if st.session_state.get("_log_global_prev") != use_log_scale:
+        for _lk in LOG_TOGGLE_KEYS:
+            st.session_state[_lk] = use_log_scale
+        st.session_state["_log_global_prev"] = use_log_scale
     st.markdown("---")
     st.caption("데이터: Yahoo Finance · FinanceDataReader(FRED/KRX) · pykrx")
     st.caption("색상 관례: 상승 빨강 / 하락 파랑 (국내 기준)")
@@ -2950,10 +3002,14 @@ with tab1:
                 fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], name="RSI", line=dict(color=TEAL)), curr, 1)
                 fig.add_hline(y=70, line_dash="dash", line_color=UP, row=curr, col=1)
                 fig.add_hline(y=30, line_dash="dash", line_color=DOWN, row=curr, col=1)
-            if use_log_scale:
-                fig.update_yaxes(type="log", row=1, col=1)
+            _t1_log_ok = log_scale_eligible(df["Close"])
+            if log_toggle("t1_price_log", "📐 가격 차트 로그 스케일 (Y축)",
+                          disabled=not _t1_log_ok) and _t1_log_ok:
+                apply_log_scale(fig, rows=[1])
             fig.update_layout(xaxis_rangeslider_visible=False)
             st.plotly_chart(style_fig(fig, height=820, title=f"{target_t1} · {freq_option}"), width="stretch")
+            st.caption("로그 토글은 가격 패널에만 적용됩니다. 거래량·MACD(음수 가능)·RSI(0~100)는 선형 축을 유지합니다."
+                       + ("" if _t1_log_ok else " 지금 가격은 음수·0이 섞여 로그 축을 쓸 수 없습니다."))
 
             # --- 수급 프록시 패널 (신규) ---
             st.markdown("#### 수급 프록시 패널")
@@ -2989,6 +3045,7 @@ with tab1:
                 ff.add_hline(y=20, line_dash="dash", line_color=DOWN, row=2, col=1)
                 ff.add_hline(y=0, line_color="#B9BEC7", row=2, col=1)
                 st.plotly_chart(style_fig(ff, height=460, title=f"{target_t1} 수급 프록시 (최근 250일)"), width="stretch")
+                st.caption("OBV 정규화·CMF는 음수가 될 수 있고 MFI는 0~100 범위라 이 차트에는 로그 축을 적용하지 않습니다.")
             download_csv(df, "📥 분석 데이터 CSV 다운로드", f"{target_t1}_analysis.csv")
 
 # ---------------- [탭 2] 글로벌 비교 ----------------
@@ -3049,6 +3106,7 @@ with tab2:
                         marker_color=np.where(contrib_sorted["기여도"] >= 0, UP, DOWN)))
                     fb2.add_vline(x=0, line_color="#5B6472")
                     st.plotly_chart(style_fig(fb2, height=340, title="팩터별 기여도 (오른쪽=Risk-On 쪽)"), width="stretch")
+            st.caption("레짐 게이지는 0~100 고정 범위, 팩터 기여도는 음수·양수가 섞여 있어 두 차트 모두 로그 축을 적용하지 않습니다.")
             if not regime_detail.empty:
                 st.dataframe(regime_detail, width="stretch", hide_index=True)
                 st.caption(f"팩터 {frame_asof_label(pd.DataFrame({k: v[0] for k, v in factor_series.items()}), kind='결정값')}"
@@ -3078,7 +3136,8 @@ with tab2:
                 fh.add_hline(y=35, line_dash="dot", line_color=DOWN)
                 fh.update_yaxes(range=[0, 100], title_text="레짐 점수")
                 st.plotly_chart(style_fig(fh, height=420, title="매크로 레짐 점수 히스토리"), width="stretch")
-                st.caption(f"히스토리 {series_range_label(hist, kind='결정값')}")
+                st.caption(f"히스토리 {series_range_label(hist, kind='결정값')}"
+                           " · 0~100 점수라 로그 축은 적용하지 않습니다.")
                 transitions = regime_transitions(hist)
                 if not transitions.empty:
                     cur = transitions.iloc[-1]
@@ -3126,10 +3185,15 @@ with tab2:
                     y = (m_df[a] / base - 1) * 100 if norm else m_df[a]
                     f2.add_trace(go.Scatter(x=m_df.index, y=y, name=f"[지표] {a}",
                                             line=dict(dash="dot", width=1.6, color=PALETTE[(j + 3) % len(PALETTE)])), secondary_y=True)
-            if use_log_scale and not norm:
-                f2.update_yaxes(type="log", secondary_y=False); f2.update_yaxes(type="log", secondary_y=True)
+            _multi_log_ok = (not norm) and all(
+                log_scale_eligible(m_df[a]) for a in left_list + r_in if a in m_df.columns)
+            if log_toggle("t2_multi_log", disabled=not _multi_log_ok) and _multi_log_ok:
+                apply_log_scale(f2, secondary_ys=[False, True])
             st.plotly_chart(style_fig(f2, height=600, title="다중 자산 비교"), width="stretch")
-            st.caption(f"{frame_asof_label(m_df)} · 조회 {now_kst_str()} KST · 실시간 아님")
+            st.caption(f"{frame_asof_label(m_df)} · 조회 {now_kst_str()} KST · 실시간 아님"
+                       + ("" if _multi_log_ok else
+                          " · 정규화(%) 모드이거나 음수·0 지표가 섞여 로그 축을 쓸 수 없습니다. "
+                          "정규화를 끄고 양수 지표만 고르면 토글이 활성화됩니다."))
 
             # 성과 요약표 + 상관관계 (신규)
             rows = []
@@ -3149,6 +3213,7 @@ with tab2:
                 fc.update_xaxes(tickangle=-30, tickfont=dict(size=10))
                 fc.update_yaxes(tickfont=dict(size=10))
                 st.plotly_chart(style_fig(fc, height=440, title="일별 수익률 상관관계"), width="stretch")
+                st.caption("상관계수(-1~1) 히트맵이라 로그 축이 없습니다.")
 
             # --- 프리셋 종목 수급 프록시 비교 (버튼 뒤에서만 조회해 속도 유지) ---
             st.markdown("#### 프리셋 종목 수급 프록시 비교")
@@ -3276,12 +3341,21 @@ with tab2:
                                                line=dict(color=NAVY, width=1.6), fill="tozeroy",
                                                fillcolor="rgba(15,32,67,0.07)"), row=2, col=1)
                     f_abs.add_hline(y=0, line_color="#B9BEC7", row=2, col=1)
-                if use_log_scale:
-                    f_abs.update_yaxes(type="log", secondary_y=False, row=1, col=1)
-                    f_abs.update_yaxes(type="log", secondary_y=True, row=1, col=1)
+                _abs_l_ok = log_scale_eligible(abs_df[abs_l_single])
+                _abs_r_ok = log_scale_eligible(abs_df[abs_r_in])
+                if log_toggle("t2_abs_log", disabled=not (_abs_l_ok or _abs_r_ok)):
+                    if _abs_l_ok:
+                        apply_log_scale(f_abs, rows=[1], secondary_ys=[False])
+                    if _abs_r_ok:
+                        apply_log_scale(f_abs, rows=[1], secondary_ys=[True])
                 st.plotly_chart(style_fig(f_abs, height=620, title=f"{abs_l_single} vs {abs_r_in} (절대값)"), width="stretch")
                 st.caption(f"{abs_l_single} {asof_label(series_asof(abs_df[abs_l_single]))} · "
-                           f"{abs_r_in} {asof_label(series_asof(abs_df[abs_r_in]), kind='결정값')}")
+                           f"{abs_r_in} {asof_label(series_asof(abs_df[abs_r_in]), kind='결정값')}"
+                           + ("" if (_abs_l_ok and _abs_r_ok) else
+                              " · 로그 축은 양수인 쪽에만 적용됩니다"
+                              f" (좌측 {'가능' if _abs_l_ok else '불가 — 음수·0 포함'},"
+                              f" 우측 {'가능' if _abs_r_ok else '불가 — 음수·0 포함'}).")
+                           + (" 롤링 상관 패널은 -1~1 범위라 선형 축을 유지합니다." if show_corr else ""))
                 total_corr = abs_df[abs_l_single].pct_change().corr(abs_df[abs_r_in].pct_change())
                 st.markdown(f'<div class="insight">전체 기간 일별 수익률 상관계수: <b>{total_corr:.2f}</b> — '
                             + ("두 자산이 대체로 같은 방향으로 움직였습니다." if total_corr > 0.3 else
@@ -3372,6 +3446,7 @@ with tab2:
                         st.plotly_chart(style_fig(fl, height=420,
                                                   title=f"{sens_target} vs {leadlag_macro} 선행-후행 상관"),
                                         width="stretch")
+                        st.caption("상관계수(-1~1) 차트라 로그 축을 적용하지 않습니다.")
                         lag_txt = (f"매크로가 약 {int(best['lag(일)'])}일 먼저 움직일 때" if best["lag(일)"] > 0 else
                                    f"종목이 약 {int(-best['lag(일)'])}일 먼저 움직일 때" if best["lag(일)"] < 0 else
                                    "같은 날 움직일 때")
@@ -3395,8 +3470,9 @@ with tab3:
             df_3y = fetch_data(t_a, pd.Timestamp.now() - pd.Timedelta(days=1095))
             if df_3y is not None and not df_3y.empty:
                 f3 = go.Figure(go.Scatter(x=df_3y.index, y=df_3y["Close"], name=t_a, line=dict(color=NAVY, width=2.2)))
-                if use_log_scale:
-                    f3.update_yaxes(type="log")
+                _t3_log_ok = log_scale_eligible(df_3y["Close"])
+                if log_toggle("t3_price_log", disabled=not _t3_log_ok) and _t3_log_ok:
+                    apply_log_scale(f3)
                 st.plotly_chart(style_fig(f3, height=420, title=f"{t_a} · 최근 3년 주가"), width="stretch")
                 st.caption(f"{t_a} {asof_label(df_3y.index[-1])}")
             st.markdown("#### 섹터 내 경쟁사 펀더멘털 비교")
@@ -3450,7 +3526,10 @@ with tab3:
                                     text="종목명", color_discrete_map={"대상": UP, "피어": NAVY},
                                     labels={"Fwd PER": "Forward PER (배)", "ROE(%)": "ROE (%)"})
                     fs.update_traces(textposition="top center", textfont=dict(size=10))
+                    if log_toggle("t3_scatter_log", "📐 로그 스케일 (X축 · Fwd PER)"):
+                        apply_log_scale(fs, axis="x")
                     st.plotly_chart(style_fig(fs, height=460, title="밸류에이션 맵 — 싸면서(Fwd PER↓) 잘 버는(ROE↑) 종목 찾기"), width="stretch")
+                    st.caption("ROE는 음수가 될 수 있어 Y축은 선형으로 두고, 양수인 Fwd PER(X축)만 로그로 바꿀 수 있습니다.")
                 elif len(vdf) >= 2:
                     st.caption("Fwd PER·ROE가 모두 있는 종목이 2개 미만이라 밸류에이션 맵은 생략했습니다.")
                 download_csv(vdf, "📥 밸류에이션 표 CSV", "valuation_peers.csv")
@@ -3493,6 +3572,7 @@ with tab4:
                 fc.update_xaxes(tickangle=-30, tickfont=dict(size=10))
                 fc.update_yaxes(tickfont=dict(size=10))
                 st.plotly_chart(style_fig(fc, height=460), width="stretch")
+                st.caption("상관계수(-1~1) 히트맵이라 로그 축이 없습니다.")
 
                 st.subheader("성과 시뮬레이터")
                 sa = st.multiselect("편입 자산", options=list(df_m.columns),
@@ -3538,7 +3618,12 @@ with tab4:
                                                     line=dict(color=GOLD, width=1.6, dash="dash")), 1, 1)
                         fb.add_trace(go.Scatter(x=dd.index, y=dd * 100, name="Drawdown",
                                                 line=dict(color=UP), fill="tozeroy", fillcolor="rgba(192,57,43,0.12)"), 2, 1)
+                        _cum_log_ok = log_scale_eligible(cr)
+                        if log_toggle("t4_cum_log", "📐 누적 성과 로그 스케일 (Y축)",
+                                      disabled=not _cum_log_ok) and _cum_log_ok:
+                            apply_log_scale(fb, rows=[1])
                         st.plotly_chart(style_fig(fb, height=680, title=f"누적 성과 · {rebalance}"), width="stretch")
+                        st.caption("로그 토글은 누적 성과(시작=100) 패널에만 적용됩니다. 아래 낙폭(Drawdown)은 음수라 선형 축을 유지합니다.")
                         pstats = perf_stats(cr)
                         metric_row([
                             ("누적 수익률", pct(cr.iloc[-1] / 100 - 1)),
@@ -3575,7 +3660,12 @@ with tab4:
                                     marker=dict(size=12, color=opt_colors.get(strat, NAVY),
                                                 line=dict(color="#FFFFFF", width=1.5))))
                             fig_opt.update_layout(xaxis_title="연 변동성(%)", yaxis_title="연 기대수익률(%)")
+                            _front_log_ok = log_scale_eligible(cloud["연 변동성(%)"])
+                            if log_toggle("t4_frontier_log", "📐 로그 스케일 (X축 · 변동성)",
+                                          disabled=not _front_log_ok) and _front_log_ok:
+                                apply_log_scale(fig_opt, axis="x")
                             st.plotly_chart(style_fig(fig_opt, height=460, title="효율적 프론티어 근사 (무작위 포트폴리오 산포도)"), width="stretch")
+                            st.caption("기대수익률(Y축)은 음수가 될 수 있어 선형으로 두고, 변동성(X축)만 로그로 바꿀 수 있습니다.")
 
 # ---------------- [탭 5] 배당 트래커 ----------------
 with tab5:
@@ -3639,8 +3729,9 @@ with tab5:
                             marker=dict(color=GOLD, size=10, symbol="diamond"), name="배당 지급",
                             text=[f"{unit}{v:,.2f}" if not is_kr else f"{v:,.0f}원" for v in div_plot_data["Amount"]],
                             textposition="top center"))
-                if use_log_scale:
-                    fig_div.update_yaxes(type="log")
+                _t5_log_ok = log_scale_eligible(df_price["Close"])
+                if log_toggle("t5_price_log", disabled=not _t5_log_ok) and _t5_log_ok:
+                    apply_log_scale(fig_div)
                 st.plotly_chart(style_fig(fig_div, height=440, title=f"{target_t5} 주가 · 배당 시점"), width="stretch")
                 st.caption(f"주가 {asof_label(df_price.index[-1])}"
                            + (f" · 마지막 배당락일 {asof_short(divs_5y.index[-1])}" if len(divs_5y) else "")
@@ -3683,6 +3774,7 @@ with tab5:
                                                 name="누적 배당", line=dict(color=GOLD, width=2.2), yaxis="y2"))
                         fa.update_layout(yaxis2=dict(overlaying="y", side="right", showgrid=False))
                         st.plotly_chart(style_fig(fa, height=380, title="연도별 배당금 · 누적 배당"), width="stretch")
+                        st.caption("막대 차트는 로그 축에서 막대 길이가 왜곡돼 로그 토글을 달지 않았습니다.")
                 else:
                     st.info("최근 5년 내 배당 지급 이력이 없습니다.")
 
@@ -3834,8 +3926,14 @@ with tab7:
                     fig_r.add_trace(go.Scatter(x=flow_df7.index, y=flow_df7["CMF20"] * 100,
                                                name="CMF20 ×100", line=dict(color=UP, width=1.4)), 2, 1)
                     fig_r.add_hline(y=0, line_color="#B9BEC7", row=2, col=1)
+            _t7_log_ok = all(log_scale_eligible(d["Close"]) for d in (ks200, kodex)
+                             if d is not None and not d.empty)
+            if log_toggle("t7_index_log", "📐 지수 패널 로그 스케일 (Y축)",
+                          disabled=not _t7_log_ok) and _t7_log_ok:
+                apply_log_scale(fig_r, rows=[1])
             st.plotly_chart(style_fig(fig_r, height=600, title="KOSPI200 실제 지수 · KODEX200 수급 프록시"),
                             width="stretch")
+            st.caption("로그 토글은 지수(시작=100) 패널에만 적용됩니다. 아래 OBV 정규화·CMF는 음수가 될 수 있어 선형 축을 유지합니다.")
             _asof7 = []
             if ks200 is not None and not ks200.empty:
                 _asof7.append(f"KOSPI200 {asof_label(ks200.index[-1])}")
@@ -3891,6 +3989,7 @@ with tab7:
                                            name="[가상] 개인 누적 노출액 (조원)", line=dict(color=UP, dash="dot")))
                 st.plotly_chart(style_fig(fig_p, height=460, title="투자자별 누적 노출액 (시뮬레이션)"),
                                 width="stretch")
+                st.caption("누적 노출액은 음수가 될 수 있어 로그 축을 적용하지 않습니다.")
 
 # ---------------- [탭 8] ETF 왝더독 ----------------
 with tab8:
@@ -4037,6 +4136,9 @@ with tab8:
                 for i, col in enumerate(norm_fb.columns):
                     f_fb.add_trace(go.Scatter(x=norm_fb.index, y=norm_fb[col], name=col,
                                               line=dict(color=PALETTE[i % len(PALETTE)], width=1.8)))
+                _t8_log_ok = log_scale_eligible(norm_fb.values.ravel())
+                if log_toggle("t8_etf_log", disabled=not _t8_log_ok) and _t8_log_ok:
+                    apply_log_scale(f_fb)
                 st.plotly_chart(style_fig(f_fb, height=440, title="국내 ETF 정규화 가격 (시작=100, 최근 1년)"),
                                 width="stretch")
         else:
@@ -4064,6 +4166,7 @@ with tab8:
                              title="실질 패시브 자금 유입 Top 10")
             fig_bar.update_layout(yaxis={"categoryorder": "total ascending"}, showlegend=False)
             st.plotly_chart(style_fig(fig_bar, height=450), width="stretch")
+            st.caption("막대 차트는 로그 축에서 막대 길이가 왜곡돼 로그 토글을 달지 않았습니다.")
         download_csv(df_ranked, "📥 패시브 수급 랭킹 CSV", "etf_passive_ranking.csv")
 
         st.markdown("---")
@@ -4089,6 +4192,7 @@ with tab8:
                                           textfont=dict(size=10))
                     fig_pie.update_layout(showlegend=True, margin=dict(t=30, b=70, l=10, r=10))
                     st.plotly_chart(style_fig(fig_pie, height=400), width="stretch")
+                    st.caption("원형 차트라 로그 축이 없습니다.")
 
 # ---------------- [탭 9] 데일리 브리핑 ----------------
 with tab9:
@@ -4167,9 +4271,9 @@ with tab9:
         buckets = brief.get("buckets", {})
         if not buckets:
             st.info("버킷 데이터를 계산하지 못했습니다. 잠시 후 다시 실행해 주세요.")
-        for bname, brule in [("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
+        for _bi, (bname, brule) in enumerate([("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
                              ("시황", "현재 레짐(Risk-On/Off)에 맞는 수급 종목. CMF·MFI·거래량 급증·OBV + 레짐 적합."),
-                             ("매크로", "종목의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 종목.")]:
+                             ("매크로", "종목의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 종목.")]):
             b = buckets.get(bname, {})
             st.markdown(f"##### {bname} 추천 — {b.get('rule', brule)}")
             picks_b = b.get("picks")
@@ -4207,6 +4311,11 @@ with tab9:
                     fig_bt.add_trace(go.Scatter(x=be.index, y=be.values, name="벤치마크(S&P500 50% + KOSPI 50%)",
                                                 line=dict(color=GOLD, width=2, dash="dash")))
                 fig_bt.update_layout(yaxis_title="누적 가치 (시작=100)")
+                _bt_log_ok = log_scale_eligible(eq.values) and (
+                    bt.get("benchmark_equity") is None
+                    or log_scale_eligible(bt["benchmark_equity"].values))
+                if log_toggle(f"t9_bt_log_{_bi}", disabled=not _bt_log_ok) and _bt_log_ok:
+                    apply_log_scale(fig_bt)
                 st.plotly_chart(style_fig(fig_bt, height=380,
                                           title=f"{bname} 버킷 백테스트 — 누적 수익률 vs 벤치마크"),
                                 width="stretch")
