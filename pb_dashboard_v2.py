@@ -302,9 +302,9 @@ MACRO_DICT = {
     # 잘못된 레벨로 들어온 사례가 있어, 데일리 "오늘 시장 한눈에"는 FRED
     # 현물가(DCOILWTICO)를 쓴다. 레짐·매크로 분석은 변화율 기반이라 CL=F 유지.
     "WTI 원유 현물": {"ticker": "FRED:DCOILWTICO", "source": "fdr"},
-    "브렌트유 (Brent)": {"ticker": "BZ=F", "source": "yf"},
-    "구리 (Copper)": {"ticker": "HG=F", "source": "yf"},
-    "금 (Gold)": {"ticker": "GC=F", "source": "yf"},
+    "브렌트유 선물 (Brent)": {"ticker": "BZ=F", "source": "yf"},
+    "구리 선물 (Copper)": {"ticker": "HG=F", "source": "yf"},
+    "금 선물 (Gold)": {"ticker": "GC=F", "source": "yf"},
     "미국 10년물 국채금리": {"ticker": "FRED:DGS10", "source": "fdr"},
     "미국 2년물 국채금리": {"ticker": "FRED:DGS2", "source": "fdr"},
     "미국 10Y-2Y 장단기 금리차": {"ticker": "FRED:T10Y2Y", "source": "fdr"},
@@ -459,7 +459,7 @@ def find_theme_and_peers(target: str):
 def fetch_data(name_or_ticker: str, start_date):
     """종목명 / 티커 / 매크로 이름 -> OHLCV DataFrame (실패 시 None).
 
-    매크로 지표를 먼저 본다. 한글 이름("금 (Gold)", "WTI 원유 현물" 등)은
+    매크로 지표를 먼저 본다. 한글 이름("금 선물 (Gold)", "WTI 원유 현물" 등)은
     한국 종목 분기로 빠지면 get_yf_ticker가 공백 포함 문자열을 그대로
     야후에 넘기고, yfinance는 티커를 공백으로 쪼개 다운로드한다.
     그래서 "WTI 원유 현물"이 W&T Offshore(NYSE:WTI, 약 $2.94) 주가로
@@ -2334,8 +2334,8 @@ REGIME_FACTORS = [
     ("장단기 금리차 10Y-2Y", "미국 10Y-2Y 장단기 금리차", +1, 0.8),
     ("하이일드 스프레드", "미국 하이일드 스프레드", -1, 1.0),
     ("WTI 원유 선물", "WTI 원유 선물", +1, 0.6),
-    ("금", "금 (Gold)", -1, 0.6),
-    ("구리/금 비율", "구리/금", +1, 0.9),
+    ("금 선물", "금 선물 (Gold)", -1, 0.6),
+    ("구리선물/금선물 비율", "구리/금", +1, 0.9),
     ("원/달러 환율", "원/달러 환율", -1, 0.8),
     ("필라델피아 반도체 SOX", "필라델피아 반도체 지수", +1, 0.8),
 ]
@@ -2358,10 +2358,10 @@ MACRO_PRESETS = {
                   ["원/달러 환율", "한국 3년물 국채금리"],
                   "환율 상승이 내수·플랫폼주에 부담으로 작용하는 구간을 봅니다."),
     "원자재 연동 (에너지·소재)": ("XOM, S-Oil, POSCO홀딩스",
-                  ["WTI 원유 선물", "브렌트유 (Brent)", "구리 (Copper)", "금 (Gold)"],
+                  ["WTI 원유 선물", "브렌트유 선물 (Brent)", "구리 선물 (Copper)", "금 선물 (Gold)"],
                   "유가·구리 가격이 에너지·소재주와 얼마나 같이 움직이는지 봅니다."),
     "위기 · 안전자산": ("삼성전자, NVDA",
-                  ["VIX (공포지수)", "MOVE 인덱스 (채권 변동성)", "금 (Gold)", "미국 하이일드 스프레드", "달러 인덱스 (DXY)"],
+                  ["VIX (공포지수)", "MOVE 인덱스 (채권 변동성)", "금 선물 (Gold)", "미국 하이일드 스프레드", "달러 인덱스 (DXY)"],
                   "공포지표가 튈 때 주식이 얼마나 빠지는지, 안전자산이 버티는지 봅니다."),
 }
 
@@ -2381,7 +2381,7 @@ DAILY_INDEX = [
     ("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11"), ("S&P500", "^GSPC"),
     ("나스닥", "^IXIC"), ("다우", "^DJI"), ("VIX", "VIX (공포지수)"),
     ("달러인덱스", "달러 인덱스 (DXY)"), ("원/달러", "원/달러 환율"),
-    ("WTI 현물", "WTI 원유 현물"), ("금", "금 (Gold)"),
+    ("WTI 현물", "WTI 원유 현물"), ("금 선물", "금 선물 (Gold)"),
     ("미국 10년물", "미국 10년물 국채금리"),
 ]
 
@@ -2459,7 +2459,7 @@ def fetch_daily_briefing():
     # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (730일)
     try:
         regime_start = pd.Timestamp.now() - pd.Timedelta(days=730)
-        fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 (Copper)"]
+        fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 선물 (Copper)"]
         with ThreadPoolExecutor(max_workers=8) as ex:
             futs = {ex.submit(fetch_data, mk, regime_start): mk for mk in fetch_keys}
             series_by_key = {}
@@ -2476,11 +2476,11 @@ def fetch_daily_briefing():
                 continue
             if macro_key in series_by_key:
                 factor_series[label] = (series_by_key[macro_key], sign, weight)
-        copper, gold = series_by_key.get("구리 (Copper)"), series_by_key.get("금 (Gold)")
+        copper, gold = series_by_key.get("구리 선물 (Copper)"), series_by_key.get("금 선물 (Gold)")
         if copper is not None and gold is not None:
             ratio = (copper / gold).dropna()
             if len(ratio) >= 20:
-                factor_series["구리/금 비율"] = (ratio, +1, 0.9)
+                factor_series["구리선물/금선물 비율"] = (ratio, +1, 0.9)
         score, detail = compute_regime_score(factor_series)
         if factor_series:
             out["regime_asof"] = frame_asof_label(
@@ -2847,7 +2847,7 @@ with tab2:
             factor_series = {}
             # 구리/금 비율용으로 구리도 함께 받는다. 예전 코드는 구리를
             # 루프에서 건너뛰고 뒤에서 한 번 더 조회해 중복 호출이 있었다.
-            fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 (Copper)"]
+            fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 선물 (Copper)"]
             with ThreadPoolExecutor(max_workers=8) as ex:
                 futs = {ex.submit(fetch_data, mk, regime_start): mk for mk in fetch_keys}
                 series_by_key = {}
@@ -2863,11 +2863,11 @@ with tab2:
                     continue
                 if macro_key in series_by_key:
                     factor_series[label] = (series_by_key[macro_key], sign, weight)
-            copper, gold = series_by_key.get("구리 (Copper)"), series_by_key.get("금 (Gold)")
+            copper, gold = series_by_key.get("구리 선물 (Copper)"), series_by_key.get("금 선물 (Gold)")
             if copper is not None and gold is not None:
                 ratio = (copper / gold).dropna()
                 if len(ratio) >= 20:
-                    factor_series["구리/금 비율"] = (ratio, +1, 0.9)
+                    factor_series["구리선물/금선물 비율"] = (ratio, +1, 0.9)
             regime_score, regime_detail = compute_regime_score(factor_series)
         if regime_score is None:
             st.warning("매크로 지표를 불러오지 못해 레짐 점수를 계산할 수 없습니다. 잠시 후 다시 시도해 주세요.")
@@ -3165,7 +3165,7 @@ with tab2:
                     ("필라델피아 반도체 SOX", "필라델피아 반도체 지수", "pct"),
                     ("원/달러 환율", "원/달러 환율", "pct"),
                     ("하이일드 스프레드", "미국 하이일드 스프레드", "diff"),
-                    ("금", "금 (Gold)", "pct"),
+                    ("금 선물", "금 선물 (Gold)", "pct"),
                 ]
                 macro_map, transform_map = {}, {}
                 with st.spinner("매크로 지표 조회 중... (병렬 조회)"):
@@ -3958,7 +3958,8 @@ with tab9:
                 items.append((f"{r['자산']} ({asof_label(r.get('기준일'))})", val, delta))
             metric_row(items, per_row=3)
             st.caption("카드 이름 옆 날짜가 각 지수의 기준일입니다 — 미국 지수는 한국보다 하루 전 종가일 수 있습니다. "
-                       "WTI 현물은 FRED 현물가라, 글로벌 비교 탭 레짐의 WTI 선물(CL=F)과 값·기준일이 다를 수 있습니다.")
+                       "WTI 현물은 FRED 현물가라, 글로벌 비교 탭 레짐의 WTI 선물(CL=F)과 값·기준일이 다를 수 있습니다. "
+                       "금 선물은 GC=F 선물 종가 기준입니다.")
         # 2) 오늘의 레짐 한 줄 요약 (탭2와 같은 계산 재사용)
         st.markdown("#### 오늘의 레짐 한 줄 요약")
         rs = brief["regime_score"]
