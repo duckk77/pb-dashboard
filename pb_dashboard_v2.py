@@ -305,6 +305,8 @@ MACRO_DICT = {
     "브렌트유 선물 (Brent)": {"ticker": "BZ=F", "source": "yf"},
     "구리 선물 (Copper)": {"ticker": "HG=F", "source": "yf"},
     "금 선물 (Gold)": {"ticker": "GC=F", "source": "yf"},
+    "은 선물 (Silver)": {"ticker": "SI=F", "source": "yf"},
+    "천연가스 선물 (Natural Gas)": {"ticker": "NG=F", "source": "yf"},
     "미국 10년물 국채금리": {"ticker": "FRED:DGS10", "source": "fdr"},
     "미국 2년물 국채금리": {"ticker": "FRED:DGS2", "source": "fdr"},
     "미국 10Y-2Y 장단기 금리차": {"ticker": "FRED:T10Y2Y", "source": "fdr"},
@@ -455,8 +457,22 @@ def find_theme_and_peers(target: str):
             return theme, ", ".join([p for p in peers if p.upper() != target.upper() and p != target])
     return "직접입력", ""
 
-@st.cache_data(ttl=1800, show_spinner=False)
+def normalize_start_date(start_date) -> str:
+    """조회 시작일을 'YYYY-MM-DD' 날짜 문자열로 정규화한다.
+
+    호출 측은 pd.Timestamp.now() - Timedelta(days=N)처럼 시각·마이크로초까지
+    붙은 값을 넘긴다. 그 값을 그대로 st.cache_data 키로 쓰면 실행할 때마다
+    키가 달라져 30분 캐시가 사실상 한 번도 맞지 않고 매번 다시 다운로드한다.
+    날짜 단위로 잘라 같은 날 같은 기간 조회는 캐시를 공유하게 한다."""
+    return pd.Timestamp(start_date).strftime("%Y-%m-%d")
+
 def fetch_data(name_or_ticker: str, start_date):
+    """종목명/티커/매크로 이름 -> OHLCV DataFrame (실패 시 None).
+    시작일을 날짜로 정규화해 캐시 키가 실행마다 달라지지 않게 한다."""
+    return _fetch_data_cached(name_or_ticker, normalize_start_date(start_date))
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_data_cached(name_or_ticker: str, start_date: str):
     """종목명 / 티커 / 매크로 이름 -> OHLCV DataFrame (실패 시 None).
 
     매크로 지표를 먼저 본다. 한글 이름("금 선물 (Gold)", "WTI 원유 현물" 등)은
@@ -2358,10 +2374,12 @@ MACRO_PRESETS = {
                   ["원/달러 환율", "한국 3년물 국채금리"],
                   "환율 상승이 내수·플랫폼주에 부담으로 작용하는 구간을 봅니다."),
     "원자재 연동 (에너지·소재)": ("XOM, S-Oil, POSCO홀딩스",
-                  ["WTI 원유 선물", "브렌트유 선물 (Brent)", "구리 선물 (Copper)", "금 선물 (Gold)"],
-                  "유가·구리 가격이 에너지·소재주와 얼마나 같이 움직이는지 봅니다."),
+                  ["WTI 원유 선물", "브렌트유 선물 (Brent)", "천연가스 선물 (Natural Gas)",
+                   "구리 선물 (Copper)", "금 선물 (Gold)", "은 선물 (Silver)"],
+                  "유가·가스·구리·귀금속 선물 가격이 에너지·소재주와 얼마나 같이 움직이는지 봅니다."),
     "위기 · 안전자산": ("삼성전자, NVDA",
-                  ["VIX (공포지수)", "MOVE 인덱스 (채권 변동성)", "금 선물 (Gold)", "미국 하이일드 스프레드", "달러 인덱스 (DXY)"],
+                  ["VIX (공포지수)", "MOVE 인덱스 (채권 변동성)", "금 선물 (Gold)", "은 선물 (Silver)",
+                   "미국 하이일드 스프레드", "달러 인덱스 (DXY)"],
                   "공포지표가 튈 때 주식이 얼마나 빠지는지, 안전자산이 버티는지 봅니다."),
 }
 
@@ -2496,9 +2514,32 @@ def fetch_daily_briefing():
         out["failed"].append("레짐 계산 실패")
     # 3) 추천 종목: 가격(120일) + 수급 + info 병렬 조회
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    ohlcv3y = {}
     try:
         start120 = pd.Timestamp.now() - pd.Timedelta(days=120)
-        prices = _daily_close_frame(universe, start120)
+        # 유니버스 3년치를 한 번만 받아 추천(최근 120일)과 버킷 백테스트(3년)에
+        # 함께 쓴다. 예전에는 120일치를 받고 뒤에서 3년치를 또 받아 같은 종목
+        # 30개를 두 번 다운로드했다(데일리 첫 조회가 2분 넘게 걸리던 요인).
+        start3y = pd.Timestamp.now() - pd.Timedelta(days=3 * 365)
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(fetch_data, n, start3y): n for n in universe}
+            for fut in as_completed(futs):
+                try:
+                    d = fut.result()
+                except Exception:
+                    d = None
+                if d is not None and not d.empty and "Close" in d.columns:
+                    ohlcv3y[futs[fut]] = d
+        prices = pd.DataFrame()
+        for n in universe:
+            d = ohlcv3y.get(n)
+            if d is None:
+                continue
+            s120 = d.loc[d.index >= start120.normalize(), "Close"].rename(n)
+            if s120.empty:
+                continue
+            prices = s120.to_frame() if prices.empty else prices.join(s120, how="outer")
+        prices = prices.sort_index() if not prices.empty else prices
         # 1차 조회에서 빠진 종목은 야후 직접 경로로 1회 재시도한다.
         missing = [n for n in universe if n not in prices.columns]
         if missing:
@@ -2515,7 +2556,9 @@ def fetch_daily_briefing():
 
         def _flow_and_info(name):
             try:
-                df = fetch_data(name, start120)
+                d3 = ohlcv3y.get(name)
+                df = (d3.loc[d3.index >= start120.normalize()]
+                      if d3 is not None else fetch_data(name, start120))
                 summ, _ = flow_indicators(df) if df is not None else ({}, pd.DataFrame())
             except Exception:
                 summ = {}
@@ -2585,17 +2628,9 @@ def fetch_daily_briefing():
         flow_by = locals().get("flow_by", {})
         info_by = locals().get("info_by", {})
         prices = locals().get("prices", pd.DataFrame())
+        # ohlcv3y는 추천 단계에서 이미 받아 둔 3년치를 재사용한다(중복 조회 제거).
+        ohlcv3y = locals().get("ohlcv3y", {})
         start3y = pd.Timestamp.now() - pd.Timedelta(days=3 * 365)
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(fetch_data, n, start3y): n for n in universe}
-            ohlcv3y = {}
-            for fut in as_completed(futs):
-                try:
-                    d = fut.result()
-                except Exception:
-                    d = None
-                if d is not None and not d.empty and "Close" in d.columns:
-                    ohlcv3y[futs[fut]] = d
         macro_keys = {"미국 10년물 금리": "미국 10년물 국채금리",
                       "달러 인덱스": "달러 인덱스 (DXY)",
                       "VIX": "VIX (공포지수)", "WTI 선물": "WTI 원유 선물",
@@ -2615,11 +2650,10 @@ def fetch_daily_briefing():
         # 벤치마크: S&P500 50% + KOSPI 50% (정규화 후 평균)
         bench = None
         try:
-            b_us = _daily_close_frame(["^GSPC"], start3y)
-            b_kr = _daily_close_frame(["^KS11"], start3y)
-            if not b_us.empty and not b_kr.empty:
-                bu = (b_us.iloc[:, 0] / b_us.iloc[0, 0]).rename("us")
-                bk = (b_kr.iloc[:, 0] / b_kr.iloc[0, 0]).rename("kr")
+            b_frame = _daily_close_frame(["^GSPC", "^KS11"], start3y)
+            if "^GSPC" in b_frame.columns and "^KS11" in b_frame.columns:
+                bu = (b_frame["^GSPC"] / b_frame["^GSPC"].dropna().iloc[0]).rename("us")
+                bk = (b_frame["^KS11"] / b_frame["^KS11"].dropna().iloc[0]).rename("kr")
                 bench = pd.concat([bu, bk], axis=1).mean(axis=1)
         except Exception:
             bench = None
@@ -3166,6 +3200,8 @@ with tab2:
                     ("원/달러 환율", "원/달러 환율", "pct"),
                     ("하이일드 스프레드", "미국 하이일드 스프레드", "diff"),
                     ("금 선물", "금 선물 (Gold)", "pct"),
+                    ("은 선물", "은 선물 (Silver)", "pct"),
+                    ("천연가스 선물", "천연가스 선물 (Natural Gas)", "pct"),
                 ]
                 macro_map, transform_map = {}, {}
                 with st.spinner("매크로 지표 조회 중... (병렬 조회)"):
