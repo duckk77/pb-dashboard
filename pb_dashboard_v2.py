@@ -2602,6 +2602,50 @@ def _fetch_daily_info(name):
     except Exception:
         return None
 
+def backtest_cache_key(bucket_name, day) -> str:
+    """버킷 백테스트 캐시 키: 버킷 + 날짜(KST). 백테스트는 월말 리밸런싱
+    시뮬레이션이라 하루 안에 결과가 거의 안 바뀌므로, 데일리 브리핑
+    1시간 캐시가 만료돼도 백테스트(약 12초)는 다시 계산하지 않는다."""
+    return f"{bucket_name}|{day}"
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _cached_bucket_backtest(bucket_name, day_key):
+    """버킷 백테스트 1개, 최대 6시간 캐시 (키에 날짜 포함).
+
+    데이터는 fetch_data(30분 캐시)에서 받으므로 데일리 프리페치 직후에는
+    캐시 적중으로 다운로드가 없고, 캐시가 살아 있는 동안은 이 함수 자체가
+    실행되지 않아 가격 캐시가 만료돼도 재계산·재다운로드가 없다.
+    계산 실패(None)는 예외로 올려 캐시에 남기지 않는다 — 일시적 조회
+    실패가 6시간 동안 빈 백테스트로 굳는 것을 막기 위해서다."""
+    universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    start = pd.Timestamp.now() - pd.Timedelta(days=3 * 365)
+    names = universe + list(DAILY_BUCKET_MACRO.values()) + ["^GSPC", "^KS11"]
+    fetched = {}
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        futs = {ex.submit(fetch_data, n, start): n for n in dict.fromkeys(names)}
+        for fut in as_completed(futs):
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            if res is not None and not res.empty and "Close" in res.columns:
+                fetched[futs[fut]] = res
+    ohlcv = {n: fetched[n] for n in universe if n in fetched}
+    macro = {lab: pd.Series(fetched[mk]["Close"]).dropna()
+             for lab, mk in DAILY_BUCKET_MACRO.items() if mk in fetched}
+    bench = None
+    b_frame = _close_frame_from(fetched, ["^GSPC", "^KS11"])
+    if "^GSPC" in b_frame.columns and "^KS11" in b_frame.columns:
+        bu = (b_frame["^GSPC"] / b_frame["^GSPC"].dropna().iloc[0]).rename("us")
+        bk = (b_frame["^KS11"] / b_frame["^KS11"].dropna().iloc[0]).rename("kr")
+        bench = pd.concat([bu, bk], axis=1).mean(axis=1)
+    bt = bucket_backtest(ohlcv, macro, bucket_name, None, bench, 5, 3)
+    if bt is None:
+        raise ValueError(f"{bucket_name} 버킷 백테스트 데이터 부족")
+    bt["computed_at"] = now_kst_str()
+    bt["cache_day"] = day_key
+    return bt
+
 def _daily_price_retry(name, start_date):
     """데일리 가격 재시도 1회: fetch_data 캐시/FDR 경로를 우회해 야후에서 직접 받는다.
     야후 간헐적 차단으로 1차 조회가 실패한 종목이 있으면 다시 한 번 시도한다."""
@@ -2809,22 +2853,11 @@ def fetch_daily_briefing():
         prices = locals().get("prices", pd.DataFrame())
         # ohlcv3y는 추천 단계에서 이미 받아 둔 3년치를 재사용한다(중복 조회 제거).
         ohlcv3y = locals().get("ohlcv3y", {})
-        macro3y, macro_today = {}, {}
+        macro_today = {}
         for lab, mk in DAILY_BUCKET_MACRO.items():
             d = fetched.get(mk)
             if d is not None and not d.empty and "Close" in d.columns:
-                macro3y[lab] = pd.Series(d["Close"]).dropna()
-                macro_today[lab] = macro3y[lab]
-        # 벤치마크: S&P500 50% + KOSPI 50% (정규화 후 평균)
-        bench = None
-        try:
-            b_frame = _close_frame_from(fetched, ["^GSPC", "^KS11"])
-            if "^GSPC" in b_frame.columns and "^KS11" in b_frame.columns:
-                bu = (b_frame["^GSPC"] / b_frame["^GSPC"].dropna().iloc[0]).rename("us")
-                bk = (b_frame["^KS11"] / b_frame["^KS11"].dropna().iloc[0]).rename("kr")
-                bench = pd.concat([bu, bk], axis=1).mean(axis=1)
-        except Exception:
-            bench = None
+                macro_today[lab] = pd.Series(d["Close"]).dropna()
         # 오늘의 버킷별 점수 (최근 120일 윈도우)
         for bucket_name, rule in [
                 ("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
@@ -2864,12 +2897,16 @@ def fetch_daily_briefing():
                 daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "한국", 3),
             ], ignore_index=True) if not bdf.empty else pd.DataFrame()
             out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": None}
-        # 백테스트 3개는 서로 독립이라 병렬로 돌린다(순차면 계산 시간이 그대로 쌓인다).
+        # 백테스트 3개는 서로 독립이라 병렬로 돌린다. 결과는 최대 6시간
+        # 캐시(날짜 키 포함)라 브리핑 1시간 캐시가 만료돼도 대부분 재계산
+        # 없이 돌아온다 — 데일리 재조회에서 가장 길던 구간(약 12초) 제거.
         _bt_names = [b for b, v in out["buckets"].items() if not v["picks"].empty]
         if _bt_names:
+            _bt_day = str(kst_today())
             with ThreadPoolExecutor(max_workers=3) as ex:
-                _futs = {ex.submit(bucket_backtest, ohlcv3y, macro3y, b,
-                                   None, bench, 5, 3): b for b in _bt_names}
+                _futs = {ex.submit(_cached_bucket_backtest, b,
+                                   backtest_cache_key(b, _bt_day)): b
+                         for b in _bt_names}
                 for _fut in as_completed(_futs):
                     _b = _futs[_fut]
                     try:
@@ -4320,6 +4357,9 @@ with tab9:
                                           title=f"{bname} 버킷 백테스트 — 누적 수익률 vs 벤치마크"),
                                 width="stretch")
                 st.caption(f"마지막 리밸런싱 보유 종목: {', '.join(bt.get('holdings_last', [])) or '—'}")
+                st.caption("백테스트 결과는 최대 6시간 캐시됩니다"
+                           + (f" (계산 {bt['computed_at']} KST)" if bt.get("computed_at") else "")
+                           + ". 오늘의 추천 종목은 1시간 캐시로 따로 갱신됩니다.")
         # 4) 오늘의 급등·급락 (같은 유니버스)
         st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 30종목 기준)")
         mc1, mc2 = st.columns(2)
