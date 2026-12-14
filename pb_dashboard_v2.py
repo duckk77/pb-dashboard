@@ -2308,6 +2308,49 @@ def investor_flow_table(rows):
             .reset_index(drop=True))
 
 
+def daily_kr_flow_check(picks_kr, flow_table):
+    """데일리 한국 추천 종목 × 네이버 투자자 실수급 교차확인 표.
+
+    추천 점수는 가격·거래량 프록시 수급을 쓰므로, 외국인·기관 실제
+    순매수와 방향이 같은지 따로 대조한다. 순서는 추천 순위 그대로
+    유지하고(수급 순으로 다시 정렬하지 않음), 조회 실패 종목은
+    값을 지어내지 않고 '조회 실패'로 표시한다."""
+    if picks_kr is None or (hasattr(picks_kr, "empty") and picks_kr.empty):
+        return pd.DataFrame()
+    by_name = {}
+    if flow_table is not None and not flow_table.empty and "종목" in flow_table.columns:
+        by_name = {r["종목"]: r for _, r in flow_table.iterrows()}
+    rows = []
+    for _, pick in picks_kr.iterrows():
+        name = pick["종목"]
+        flow = by_name.get(name)
+        if flow is None:
+            rows.append({"종목": name, "데일리 점수": pick.get("데일리 점수", np.nan),
+                         "기준일": "—", "판정(최근5일)": "조회 실패",
+                         "외국인 5일 추정금액(억원)": np.nan,
+                         "기관 5일 추정금액(억원)": np.nan,
+                         "외국인 연속": "—", "외국인보유율(%)": np.nan,
+                         "교차확인": "실수급 조회 실패 — 프록시 점수만으로 판단하지 마세요"})
+            continue
+        verdict = flow.get("판정(최근5일)", "판정 불가")
+        if verdict == "외국인·기관 동반 순매수":
+            check = "실수급도 우호적 — 추천 방향과 일치"
+        elif verdict == "외국인·기관 동반 순매도":
+            check = "⚠️ 실수급은 동반 순매도 — 추천과 엇갈림, 주의"
+        elif verdict == "외국인·기관 엇갈림":
+            check = "외국인·기관 방향 혼조 — 한쪽만 보고 판단 금지"
+        else:
+            check = "판정 불가 — 원본 수치를 직접 확인하세요"
+        rows.append({"종목": name, "데일리 점수": pick.get("데일리 점수", np.nan),
+                     "기준일": flow.get("기준일", "—"), "판정(최근5일)": verdict,
+                     "외국인 5일 추정금액(억원)": flow.get("외국인 5일 추정금액(억원)", np.nan),
+                     "기관 5일 추정금액(억원)": flow.get("기관 5일 추정금액(억원)", np.nan),
+                     "외국인 연속": flow.get("외국인 연속", "—"),
+                     "외국인보유율(%)": flow.get("외국인보유율(%)", np.nan),
+                     "교차확인": check})
+    return pd.DataFrame(rows)
+
+
 def fetch_naver_investor_flow(name):
     """한국 종목 1개 투자자별 매매동향 요약. 한국 종목이 아니거나
     조회 실패면 None(값을 지어내지 않는다)."""
@@ -2725,7 +2768,8 @@ def fetch_daily_briefing():
            "picks_us": pd.DataFrame(), "picks_kr": pd.DataFrame(),
            "movers_up": pd.DataFrame(), "movers_down": pd.DataFrame(),
            "failed": [], "asof": "—", "index_asof": "기준일 미상",
-           "regime_asof": "기준일 미상", "picks_asof": "기준일 미상"}
+           "regime_asof": "기준일 미상", "picks_asof": "기준일 미상",
+           "kr_flow_check": pd.DataFrame(), "kr_flow_failed": []}
     if yf is None:
         out["failed"].append("yfinance 미설치")
         return out
@@ -2887,6 +2931,15 @@ def fetch_daily_briefing():
             chg = chg.rename(columns={"자산": "종목", "전일 대비(%)": "전일 대비(%)"})
             chg = chg.sort_values("전일 대비(%)", ascending=False)
             out["movers_up"], out["movers_down"] = daily_movers(chg)
+            # 한국 추천 상위 5개만 네이버 실수급으로 교차확인한다.
+            # 전체 유니버스(15개)가 아니라 추천 종목만 조회해 시간을 아끼고,
+            # fetch_investor_flows 자체도 1시간 캐시다.
+            if out["picks_kr"] is not None and not out["picks_kr"].empty:
+                _kr_names = tuple(out["picks_kr"]["종목"].tolist())
+                _inv_table, _inv_failed = fetch_investor_flows(_kr_names)
+                out["kr_flow_check"] = daily_kr_flow_check(
+                    out["picks_kr"], _inv_table)
+                out["kr_flow_failed"] = _inv_failed
     except Exception:
         out["failed"].append("추천 종목 조회 실패")
     _timings["picks"] = round(time.time() - _t_stage, 1)
@@ -4347,6 +4400,28 @@ with tab9:
                 for _, r in dfp.iterrows():
                     st.markdown(f"- **{r['종목']}** ({r['데일리 점수']}점): {r['근거']}"
                                 + (f"  \n  ⚠️ 주의: {r['주의']}" if r["주의"] != "—" else ""))
+        # 3-0) 한국 추천 종목 실수급 교차확인 (네이버 실데이터)
+        st.markdown("##### 🇰🇷 한국 추천 종목 실수급 교차확인 (네이버 금융 실데이터)")
+        st.markdown("위 추천 점수의 수급은 가격·거래량 프록시입니다. 아래는 네이버 금융이 "
+                    "집계한 외국인·기관 실제 순매수(최근 5거래일)로, 추천 방향과 "
+                    "같은지 대조하는 표입니다. 금액은 순매수 주식수 × 그날 종가로 "
+                    "추정한 값이라 실제 체결금액과 다를 수 있습니다.")
+        _kr_flow = brief.get("kr_flow_check")
+        if _kr_flow is None or _kr_flow.empty:
+            st.info("한국 추천 종목의 실수급을 조회하지 못했습니다. "
+                    "글로벌 비교 탭의 투자자별 수급 조회로 따로 확인해 주세요.")
+        else:
+            st.dataframe(_kr_flow.round(1), width="stretch", hide_index=True)
+            for _, r in _kr_flow.iterrows():
+                st.markdown(f"- **{r['종목']}**: {r['교차확인']} "
+                            f"({r['판정(최근5일)']}, 기준일 {r['기준일']})")
+            if brief.get("kr_flow_failed"):
+                st.caption("실수급 조회 실패로 제외된 종목: "
+                           + ", ".join(brief["kr_flow_failed"]))
+            st.caption("출처: 네이버 금융 투자자별 매매동향 (금액은 종가 기준 추정) · "
+                       "미국 종목은 해당 실데이터가 없어 교차확인 대상이 아닙니다.")
+            download_csv(_kr_flow, "📥 한국 추천 실수급 교차확인 CSV",
+                         "daily_kr_flow_check.csv")
         # 3-1) 추천 종목 — 전략별 버킷 + 백테스트 (뭉뚱그리지 않고 칸별로)
         st.markdown("#### 🎯 추천 종목 — 전략별 버킷 + 백테스트")
         st.markdown("같은 종목이라도 고른 이유가 다릅니다. 버킷마다 규칙·상위 종목·"
