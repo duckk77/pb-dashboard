@@ -1106,6 +1106,55 @@ def flow_proxy_table(dfs: dict) -> pd.DataFrame:
             .sort_values("수급점수(-5~+5)", ascending=False)
             .reset_index(drop=True))
 
+def etf_proxy_table(data: dict, benchmark_name: str = "KODEX 200") -> pd.DataFrame:
+    """{(티커, ETF명): OHLCV} -> ETF 수급 프록시 비교 표.
+
+    KRX 구성내역(PDF)을 못 가져올 때의 폴백 전용이다. 실제 패시브
+    편입·자금 유입액이 아니라 가격·거래량 프록시(수급점수 -5~+5,
+    벤치마크 대비 상대수익)로만 순위를 매긴다. 수급점수 내림차순,
+    동점이면 1개월 상대수익 내림차순. 계산 불가 ETF는 제외한다."""
+    bench = None
+    for (_tk, nm), df in (data or {}).items():
+        if nm == benchmark_name and df is not None and not df.empty:
+            bench = df["Close"]
+            break
+    rows = []
+    for (ticker, name), df in (data or {}).items():
+        if df is None or df.empty or "Close" not in df.columns:
+            continue
+        close = df["Close"].astype(float).dropna()
+        if len(close) < 22:
+            continue
+        summary, _ = flow_indicators(df)
+        score, verdict, note = flow_proxy_score(summary)
+        if pd.isna(score):
+            continue
+        def _ret(days):
+            return (float(close.iloc[-1] / close.iloc[-1 - days] - 1) * 100
+                    if len(close) > days else np.nan)
+        rows.append({
+            "ETF": name, "티커": ticker, "기준일": asof_short(close.index[-1]),
+            "수급점수(-5~+5)": score, "판정": verdict,
+            "최근가": round(float(close.iloc[-1]), 0),
+            "1개월 수익률(%)": round(_ret(21), 2),
+            "3개월 수익률(%)": round(_ret(63), 2) if len(close) > 63 else np.nan,
+            "KODEX200 대비 상대수익 1개월(%)": round(
+                relative_strength_pct(close, bench, 21), 2) if bench is not None else np.nan,
+            "KODEX200 대비 상대수익 3개월(%)": round(
+                relative_strength_pct(close, bench, 63), 2) if bench is not None else np.nan,
+            "거래량 급증률(RVOL)": round(summary.get("RVOL", np.nan), 2),
+            "MFI14": round(summary.get("MFI14", np.nan), 0),
+            "CMF20": round(summary.get("CMF20", np.nan), 3),
+            "VWAP 괴리(%)": round(summary.get("VWAP괴리(%)", np.nan), 2),
+            "근거": note,
+        })
+    if not rows:
+        return pd.DataFrame()
+    return (pd.DataFrame(rows)
+            .sort_values(["수급점수(-5~+5)", "KODEX200 대비 상대수익 1개월(%)"],
+                         ascending=False)
+            .reset_index(drop=True))
+
 # ============================================================
 # 2-2. 데일리 브리핑 — 순수 계산 함수 (Streamlit 없이 단위 테스트 가능)
 # ============================================================
@@ -4089,8 +4138,15 @@ with tab8:
     # Cloud에서는 차단돼 날짜를 8번 탐색하느라 더 느렸다. 예전에는 탭을
     # 열지도 않았는데 매번 자동 실행됐다. 버튼을 눌러야 실행하고,
     # 결과는 1시간 캐시돼 다음 로딩은 바로 표시된다.
-    if st.button("KRX ETF 구성내역 조회", type="primary", key="t8_run_btn"):
-        st.session_state["t8_run"] = True
+    _t8_b1, _t8_b2 = st.columns(2)
+    with _t8_b1:
+        if st.button("KRX ETF 구성내역 조회", type="primary", key="t8_run_btn"):
+            st.session_state["t8_run"] = True
+    with _t8_b2:
+        # KRX가 막힌 환경에서는 실패를 기다린 뒤에야 프록시를 볼 수 있었다.
+        # 프록시만 바로 보는 경로를 따로 둔다(자동 실행은 안 해 로딩 유지).
+        if st.button("ETF 수급 프록시 바로 보기", key="t8_proxy_btn"):
+            st.session_state["t8_proxy"] = True
     df_pdf_master, df_top30_master = pd.DataFrame(), pd.DataFrame()
     used_date = None
     if st.session_state.get("t8_run"):
@@ -4106,15 +4162,17 @@ with tab8:
                     break
         if used_date is not None and used_date != e_date:
             st.info(f"{e_date} 데이터가 없어 가장 최근 영업일인 {used_date} 기준으로 표시합니다.")
-    else:
+    elif not st.session_state.get("t8_proxy"):
         st.info("KRX 구성내역 조회는 ETF 30개와 전 종목 PDF를 조회해 첫 로딩이 깁니다. "
-                "위 버튼을 누르면 실행하고, 이후 1시간은 캐시로 바로 표시됩니다.")
+                "위 버튼을 누르면 실행하고, 이후 1시간은 캐시로 바로 표시됩니다. "
+                "KRX가 막힌 환경이면 'ETF 수급 프록시 바로 보기'로 가격·거래량 프록시부터 볼 수 있습니다.")
 
-    if not st.session_state.get("t8_run"):
+    if not st.session_state.get("t8_run") and not st.session_state.get("t8_proxy"):
         pass
     elif df_pdf_master.empty:
-        st.warning("KRX 구성내역을 가져오지 못했습니다. 해외 서버(Streamlit Cloud)에서 KRX 접속이 "
-                   "차단되거나 정산이 지연될 때 자주 발생합니다. 아래는 Yahoo 기반 국내 ETF 프록시 화면입니다.")
+        if st.session_state.get("t8_run"):
+            st.warning("KRX 구성내역을 가져오지 못했습니다. 해외 서버(Streamlit Cloud)에서 KRX 접속이 "
+                       "차단되거나 정산이 지연될 때 자주 발생합니다. 아래는 Yahoo 기반 국내 ETF 프록시 화면입니다.")
         # --- 폴백: yfinance 기반 국내 ETF 수급 프록시 ---
         st.markdown("#### 국내 ETF 수급 프록시 (폴백)")
         st.markdown('<p class="section-note">KRX 구성내역 대신 주요 국내 ETF의 가격·거래량으로 본 프록시입니다. '
@@ -4125,7 +4183,7 @@ with tab8:
             ("305720.KS", "KODEX 2차전지산업"), ("132030.KS", "KODEX 골드선물(H)"),
             ("261240.KS", "KODEX 미국달러선물"),
         ]
-        fb_rows, fb_prices = [], {}
+        fb_prices = {}
         with st.spinner("국내 ETF 프록시 조회 중... (병렬 조회)"):
             # 7개 ETF를 순차 조회하면 7배가 걸린다. 병렬로 한 번에 받는다.
             fb_start = pd.Timestamp.now() - pd.Timedelta(days=365)
@@ -4140,32 +4198,21 @@ with tab8:
                         d = None
                     if d is not None and not d.empty:
                         fb_data[fb_futs[fut]] = d
-            _bench = fb_data.get(("069500.KS", "KODEX 200"))
-            _bench_close = _bench["Close"] if _bench is not None else None
-            for ticker, name in fallback_etfs:
-                d = fb_data.get((ticker, name))
-                if d is None:
-                    continue
-                fb_prices[name] = d["Close"]
-                summary, _ = flow_indicators(d)
-                ret_1m = float(d["Close"].iloc[-1] / d["Close"].iloc[-22] - 1) * 100 if len(d) > 22 else np.nan
-                fb_rows.append({
-                    "ETF": name, "티커": ticker, "기준일": asof_short(d.index[-1]),
-                    "최근가": round(float(d["Close"].iloc[-1]), 0),
-                    "1개월 수익률(%)": round(ret_1m, 2) if not np.isnan(ret_1m) else np.nan,
-                    "거래량 급증률(RVOL)": round(summary.get("RVOL", np.nan), 2),
-                    "MFI14": round(summary.get("MFI14", np.nan), 0),
-                    "CMF20": round(summary.get("CMF20", np.nan), 3),
-                    "VWAP 괴리(%)": round(summary.get("VWAP괴리(%)", np.nan), 2),
-                    "KODEX200 대비 상대수익 1개월(%)": round(
-                        relative_strength_pct(d["Close"], _bench_close, 21), 2)
-                    if _bench_close is not None else np.nan,
-                })
-        if fb_rows:
-            st.dataframe(pd.DataFrame(fb_rows), width="stretch", hide_index=True)
-            st.caption("상대수익이 양수면 최근 1개월 KODEX 200보다 강했다는 뜻입니다 "
-                       "(가격 기반 프록시이며 실제 패시브 자금 유입액이 아닙니다). "
+            fb_prices = {nm: d["Close"] for (_tk, nm), d in fb_data.items()}
+            fb_table = etf_proxy_table(fb_data)
+        if not fb_table.empty:
+            st.dataframe(fb_table, width="stretch", hide_index=True)
+            _strong, _weak = fb_table.iloc[0], fb_table.iloc[-1]
+            st.markdown(
+                f"- 프록시 수급이 가장 강한 ETF: **{_strong['ETF']}** "
+                f"({_strong['수급점수(-5~+5)']:+.0f}점, {_strong['판정']}; {_strong['근거']})\n"
+                f"- 가장 약한 ETF: **{_weak['ETF']}** "
+                f"({_weak['수급점수(-5~+5)']:+.0f}점, {_weak['판정']}; {_weak['근거']})")
+            st.caption("수급점수는 CMF·OBV·MFI를 합친 가격·거래량 프록시(-5~+5)이고, "
+                       "상대수익이 양수면 KODEX 200보다 강했다는 뜻입니다. "
+                       "실제 패시브 자금 유입액이나 편입 비중이 아닙니다. "
                        f"ETF 가격 {frame_asof_label(pd.DataFrame(fb_prices))} · 조회 {now_kst_str()} KST")
+            download_csv(fb_table, "📥 ETF 수급 프록시 CSV", "etf_flow_proxy.csv")
             fb_df = pd.DataFrame(fb_prices).ffill().dropna(how="all")
             if not fb_df.empty:
                 norm_fb = fb_df / fb_df.iloc[0] * 100
