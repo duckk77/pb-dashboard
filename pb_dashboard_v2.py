@@ -2622,6 +2622,16 @@ DAILY_BUCKET_MACRO = {"미국 10년물 금리": "미국 10년물 국채금리",
                       "VIX": "VIX (공포지수)", "WTI 선물": "WTI 원유 선물",
                       "반도체 SOX": "필라델피아 반도체 지수"}
 
+# 오늘의 추천·버킷 점수가 실제로 쓰는 구간: 최근 120거래일(버킷 윈도우)과
+# 최근 120일(추천·수급). 240일이면 휴장일을 감안해도 120거래일이 들어가고,
+# 매크로 민감도도 이 윈도우와 겹치는 구간만 쓰므로 결과가 같다.
+# 3년치가 필요한 건 버킷 백테스트뿐인데, 그건 최대 6시간 캐시
+# (_cached_bucket_backtest)가 자체 조회한다. 예전처럼 프리페치에서
+# 유니버스 30종목+버킷 매크로+벤치마크를 전부 3년치로 받으면, 백테스트
+# 캐시가 살아 있는 대부분의 데일리 재조회에서도 쓰지 않는 2년치를
+# 매번 다시 받는 셈이라 가격·info 구간(콜드 약 18초)이 길어졌다.
+DAILY_PREFETCH_DAYS = 240
+
 def daily_prefetch_plan():
     """데일리 조회 계획: 이름 -> 필요한 최대 기간(일).
 
@@ -2629,7 +2639,9 @@ def daily_prefetch_plan():
     벤치마크(3년)를 단계마다 따로 병렬 조회해, 단계가 끝날 때까지
     다음 단계가 기다렸고 같은 자산(VIX·DXY·10년물 등)을 기간만 바꿔
     두 번씩 받았다. 이름별로 가장 긴 기간 한 번만 받아 각 단계에서
-    잘라 쓰면 중복 다운로드가 사라지고 전부 한 번에 병렬 조회된다."""
+    잘라 쓰면 중복 다운로드가 사라지고 전부 한 번에 병렬 조회된다.
+    유니버스·버킷 매크로는 오늘 점수에 필요한 만큼(240일)만 받고,
+    3년 백테스트 데이터는 6시간 캐시 함수가 따로 받는다."""
     plan = {}
     def _need(name, days):
         if days > plan.get(name, 0):
@@ -2641,11 +2653,9 @@ def daily_prefetch_plan():
             _need(macro_key, 730)
     _need("구리 선물 (Copper)", 730)
     for name in DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR:
-        _need(name, 3 * 365)
+        _need(name, DAILY_PREFETCH_DAYS)
     for macro_key in DAILY_BUCKET_MACRO.values():
-        _need(macro_key, 3 * 365)
-    for name in ("^GSPC", "^KS11"):
-        _need(name, 3 * 365)
+        _need(macro_key, DAILY_PREFETCH_DAYS)
     return plan
 
 def _slice_days(df, days, now=None):
@@ -2704,9 +2714,10 @@ def backtest_cache_key(bucket_name, day) -> str:
 def _cached_bucket_backtest(bucket_name, day_key):
     """버킷 백테스트 1개, 최대 6시간 캐시 (키에 날짜 포함).
 
-    데이터는 fetch_data(30분 캐시)에서 받으므로 데일리 프리페치 직후에는
-    캐시 적중으로 다운로드가 없고, 캐시가 살아 있는 동안은 이 함수 자체가
-    실행되지 않아 가격 캐시가 만료돼도 재계산·재다운로드가 없다.
+    3년치 데이터는 이 함수가 fetch_data(30분 캐시)로 직접 받는다.
+    캐시가 살아 있는 동안은 이 함수 자체가 실행되지 않아, 데일리
+    프리페치는 오늘 점수에 필요한 240일치만 받으면 된다. 콜드 상태
+    (최대 6시간에 한 번)에서는 3년치 조회 시간이 버킷 구간에 붙는다.
     계산 실패(None)는 예외로 올려 캐시에 남기지 않는다 — 일시적 조회
     실패가 6시간 동안 빈 백테스트로 굳는 것을 막기 위해서다."""
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
@@ -2852,14 +2863,14 @@ def fetch_daily_briefing():
         out["failed"].append("레짐 계산 실패")
     _timings["index_regime"] = round(time.time() - _t_stage, 1)
     _t_stage = time.time()
-    # 3) 추천 종목: 프리페치한 3년치 가격(최근 120일 슬라이스) + 수급 + info
-    ohlcv3y = {}
+    # 3) 추천 종목: 프리페치한 가격(240일, 최근 120일 슬라이스) + 수급 + info
+    ohlcv_win = {}
     try:
         start120 = pd.Timestamp.now() - pd.Timedelta(days=120)
-        ohlcv3y = {n: fetched[n] for n in universe if n in fetched}
+        ohlcv_win = {n: fetched[n] for n in universe if n in fetched}
         prices = pd.DataFrame()
         for n in universe:
-            d = ohlcv3y.get(n)
+            d = ohlcv_win.get(n)
             if d is None:
                 continue
             s120 = d.loc[d.index >= start120.normalize(), "Close"].rename(n)
@@ -2886,7 +2897,7 @@ def fetch_daily_briefing():
         flow_by, info_by = {}, dict(info_prefetch)
         for name in universe:
             try:
-                d3 = ohlcv3y.get(name)
+                d3 = ohlcv_win.get(name)
                 df = (d3.loc[d3.index >= start120.normalize()]
                       if d3 is not None else fetch_data(name, start120))
                 summ, _ = flow_indicators(df) if df is not None else ({}, pd.DataFrame())
@@ -2945,16 +2956,16 @@ def fetch_daily_briefing():
     _timings["picks"] = round(time.time() - _t_stage, 1)
     _t_stage = time.time()
     # 5) 추천 버킷 + 백테스트: 오늘의 버킷별 상위 종목과, 같은 규칙의
-    #    과거 월간 리밸런싱 시뮬레이션. 3년치 OHLCV·매크로를 한 번에 받아
-    #    1시간 캐시 안에서만 계산한다 (버튼 뒤에서만 실행).
+    #    과거 월간 리밸런싱 시뮬레이션. 오늘 점수는 프리페치한 240일치로,
+    #    3년 백테스트는 최대 6시간 캐시 함수가 자체 조회해 계산한다.
     out["buckets"] = {}
     try:
         # 3) 추천 종목 조회가 실패했으면 flow_by/info_by가 없을 수 있다.
         flow_by = locals().get("flow_by", {})
         info_by = locals().get("info_by", {})
         prices = locals().get("prices", pd.DataFrame())
-        # ohlcv3y는 추천 단계에서 이미 받아 둔 3년치를 재사용한다(중복 조회 제거).
-        ohlcv3y = locals().get("ohlcv3y", {})
+        # ohlcv_win은 추천 단계에서 이미 받아 둔 240일치를 재사용한다(중복 조회 제거).
+        ohlcv_win = locals().get("ohlcv_win", {})
         macro_today = {}
         for lab, mk in DAILY_BUCKET_MACRO.items():
             d = fetched.get(mk)
@@ -2969,7 +2980,7 @@ def fetch_daily_briefing():
             for name in universe:
                 if name not in prices.columns:
                     continue
-                w = ohlcv3y.get(name)
+                w = ohlcv_win.get(name)
                 win = w.tail(120) if w is not None and not w.empty else None
                 if win is None or len(win) < 65:
                     win = pd.DataFrame({"Close": prices[name]})
