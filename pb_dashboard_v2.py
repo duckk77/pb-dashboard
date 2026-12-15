@@ -2658,6 +2658,28 @@ def naver_etf_top_holdings(payloads):
     return df
 
 
+def naver_etf_display_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """네이버 ETF 표 표시용 프레임(문자열). 결측 순유입이 st.dataframe에서
+    문자열 "None"으로 보이던 문제(2026-12-16 라이브 검증)를 피하려고
+    결측은 "—"로, 금액은 천단위 쉼표로 직접 문자열화한다. 원본 df는
+    숫자 유지라 CSV·요약 계산에 영향이 없다."""
+    disp = df.copy()
+    text_cols = {"ETF", "코드", "기초지수", "기준일", "종목명"}
+    for col in disp.columns:
+        if col in text_cols:
+            disp[col] = ["—" if pd.isna(v) else str(v) for v in disp[col]]
+            continue
+        num = pd.to_numeric(disp[col], errors="coerce")
+        if col.endswith("(억원)"):
+            disp[col] = ["—" if pd.isna(v) else
+                         f"{v:,.1f}".removesuffix(".0") for v in num]
+        elif col in ("순위", "보유ETF수"):
+            disp[col] = ["—" if pd.isna(v) else f"{v:,.0f}" for v in num]
+        else:
+            disp[col] = ["—" if pd.isna(v) else f"{v:,.2f}" for v in num]
+    return disp
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_naver_etf_analysis(codes: tuple):
     """ETF 코드들의 네이버 실데이터 병렬 조회(1시간 캐시).
@@ -5223,7 +5245,7 @@ with tab8:
             if _etf_failed:
                 st.warning(f"일부 ETF 조회 실패({', '.join(_etf_failed)}) — "
                            "성공한 ETF만 표시합니다.")
-            st.dataframe(_etf_df, width="stretch", hide_index=True)
+            st.dataframe(naver_etf_display_frame(_etf_df), width="stretch", hide_index=True)
             _inflow_1m = _etf_df.dropna(subset=["순유입 1개월(억원)"])
             if not _inflow_1m.empty:
                 _best = _inflow_1m.loc[_inflow_1m["순유입 1개월(억원)"].idxmax()]
@@ -5236,11 +5258,11 @@ with tab8:
             _asof = _etf_df["기준일"].dropna().iloc[0] if _etf_df["기준일"].notna().any() else "미상"
             st.caption(f"출처: 네이버 금융 ETF 분석(etfAnalysis) · 기준일 {_asof} · "
                        f"조회 {now_kst_str()} KST(1시간 캐시). 순유입은 네이버 집계 누적값이며, "
-                       "괴리율은 시장가와 NAV의 차이입니다.")
+                       "괴리율은 시장가와 NAV의 차이입니다. — 표시는 결측(0 아님)입니다.")
             download_csv(_etf_df, "📥 ETF 실데이터 CSV", "etf_naver_real.csv")
             if not _hold_df.empty:
                 st.markdown("#### 상위 구성종목 합산 (ETF 7개, 각 상위 10개 기준)")
-                st.dataframe(_hold_df.head(20), width="stretch", hide_index=True)
+                st.dataframe(naver_etf_display_frame(_hold_df.head(20)), width="stretch", hide_index=True)
                 st.caption("추정 보유액 = ETF 순자산총액 × 편입비중. 네이버가 공개하는 "
                            "각 ETF 상위 10개 구성종목만 합산한 값이라 전수 구성내역(KRX PDF)과 "
                            "다르며, 실제 보유액보다 작게 나올 수 있습니다. 현금·선물 항목은 제외했습니다.")
