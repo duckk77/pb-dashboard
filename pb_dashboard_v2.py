@@ -3176,11 +3176,425 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     return out
 
 # ============================================================
+# 2-1. 덕칠이 챗봇 (데이터 기반 규칙형 답변)
+# ============================================================
+# 이 챗봇은 LLM이 아니다. Muse 대화 에이전트(덕칠이)를 공개 Streamlit
+# 앱에 직접 임베드할 API/키가 현재 구성에 없어, 대시보드가 이미 계산한
+# 실제 데이터(데일리 브리핑)에 근거해 규칙으로 답한다. 덕칠이 본인인 척
+# 하지 않고, 데이터에 없는 질문은 모른다고 답한다. 깊은 해석이 필요하면
+# 아래 스냅샷 텍스트를 Muse 채팅에 붙여넣어 맥락을 이어간다.
+CHATBOT_SUGGESTIONS = [
+    "오늘 시장 한줄 요약해줘",
+    "오늘 레짐 왜 Risk-Off야?",
+    "추천종목 왜 뽑혔어?",
+    "백테스트 승률 근거 보여줘",
+    "삼성전자 수급 어때?",
+]
+
+def _chat_is_nan(v) -> bool:
+    return v is None or (isinstance(v, float) and np.isnan(v))
+
+def _chat_num(v, digits=2, sign=False) -> str:
+    if _chat_is_nan(v):
+        return "—"
+    fmt = f"{{:+,.{digits}f}}" if sign else f"{{:,.{digits}f}}"
+    return fmt.format(float(v))
+
+def _chat_frac_pct(v, digits=1) -> str:
+    """소수 수익률(0.123) -> '+12.3%'. 결측이면 '—'."""
+    if _chat_is_nan(v):
+        return "—"
+    return f"{float(v) * 100:+,.{digits}f}%"
+
+def _chat_eok(v) -> str:
+    """억원 단위 금액 -> '1조 3,243억원' / '-5,665억원' 표기."""
+    if _chat_is_nan(v):
+        return "—"
+    v = float(v)
+    sign = "-" if v < 0 else "+"
+    a = abs(v)
+    if a >= 10000:
+        jo, eok = int(a // 10000), int(round(a % 10000))
+        return f"{sign}{jo}조 {eok:,}억원" if eok else f"{sign}{jo}조원"
+    return f"{sign}{a:,.0f}억원"
+
+def _chat_df(brief, key):
+    df = (brief or {}).get(key)
+    return df if df is not None and hasattr(df, "empty") else pd.DataFrame()
+
+def chatbot_intent(question, stock_names=None) -> dict:
+    """질문 -> {intent, stock, bucket}. 순수 함수(테스트 가능).
+
+    intent: regime / picks / backtest / flow / market / stock / help / unknown.
+    종목명은 stock_names(유니버스+한국 종목명)에서 긴 이름부터 찾는다.
+    짧은 미국 티커(V·MA 등)는 대문자 토큰일 때만 종목으로 본다 —
+    영어 단어 속 글자를 종목으로 오인하지 않기 위해서다."""
+    q = str(question or "").strip()
+    ql = q.lower()
+    stock = None
+    for name in sorted([str(n) for n in (stock_names or []) if n],
+                       key=len, reverse=True):
+        if name.isascii():
+            if len(name) <= 3:
+                hit = re.search(rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])", q)
+            else:
+                hit = re.search(rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])",
+                                q, flags=re.IGNORECASE)
+            if hit:
+                stock = name
+                break
+        elif name in q:
+            stock = name
+            break
+    bucket = None
+    for b in ("기술적", "시황", "매크로"):
+        if b in q:
+            bucket = b
+            break
+    if any(k in q for k in ("내일", "오를까", "내릴까", "전망", "예측",
+                            "사도 돼", "사야", "팔아야", "목표가")):
+        # 미래 예측·매매 판단은 데이터로 답할 수 없다. 현재 데이터 답변으로
+        # 슬쩍 바꿔 답하지 않고 unknown으로 솔직히 거절한다.
+        intent = "unknown"
+    elif any(k in q for k in ("도움", "뭘 물어", "무엇을 물어", "사용법", "기능")):
+        intent = "help"
+    elif any(k in ql for k in ("백테스트", "승률", "backtest", "과거 성과",
+                               "리밸런싱")):
+        intent = "backtest"
+    elif any(k in q for k in ("수급", "외국인", "기관", "순매수", "순매도")):
+        intent = "flow"
+    elif any(k in ql for k in ("레짐", "risk-off", "risk-on", "risk off",
+                               "risk on", "위험선호", "위험회피")):
+        intent = "regime"
+    elif any(k in q for k in ("추천", "뽑혔", "뽑힌", "선정", "버킷")):
+        intent = "picks"
+    elif any(k in ql for k in ("시장", "요약", "지수", "코스피", "코스닥",
+                               "s&p", "나스닥", "다우", "환율", "원/달러",
+                               "vix", "금리", "오늘 어때")):
+        intent = "market"
+    elif stock:
+        intent = "stock"
+    else:
+        intent = "unknown"
+    return {"intent": intent, "stock": stock, "bucket": bucket}
+
+def _chat_flow_lines(row) -> list:
+    """투자자 실수급 행(dict 또는 Series) -> 답변 줄 목록."""
+    if row is None:
+        return []
+    get = row.get if hasattr(row, "get") else lambda k, d=None: d
+    lines = [f"- 판정(최근 5거래일): **{get('판정(최근5일)', '판정 불가')}** "
+             f"(기준일 {get('기준일', '—')})",
+             f"- 외국인 5일 {_chat_eok(get('외국인 5일 추정금액(억원)'))} · "
+             f"기관 5일 {_chat_eok(get('기관 5일 추정금액(억원)'))} · "
+             f"개인 5일 {_chat_eok(get('개인 5일 추정금액(억원)'))}"]
+    if not _chat_is_nan(get("외국인 10일 추정금액(억원)")):
+        lines.append(f"- 외국인 10일 {_chat_eok(get('외국인 10일 추정금액(억원)'))} · "
+                     f"기관 10일 {_chat_eok(get('기관 10일 추정금액(억원)'))}")
+    if get("외국인 연속") and get("외국인 연속") != "—":
+        lines.append(f"- 외국인 {get('외국인 연속')}")
+    if not _chat_is_nan(get("외국인보유율(%)")):
+        lines.append(f"- 외국인 보유율 {_chat_num(get('외국인보유율(%)'), 1)}%")
+    if get("교차확인"):
+        lines.append(f"- 교차확인: {get('교차확인')}")
+    return lines
+
+def _chat_pick_line(r, score_col="데일리 점수") -> str:
+    line = (f"- **{r['종목']}** ({_chat_num(r.get(score_col), 1)}점): "
+            f"{r.get('근거', '—')}")
+    if r.get("주의") and r.get("주의") != "—":
+        line += f"  \n  ⚠️ 주의: {r['주의']}"
+    return line
+
+def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
+    """질문 + 데일리 브리핑 dict -> 실제 계산 데이터 근거 답변(마크다운).
+
+    brief가 없으면 조회가 필요하다고 안내한다. 데이터에 없는 내용은
+    지어내지 않고 모른다고 답한다. flow_row는 특정 한국 종목의 네이버
+    실수급 행(선택)이다."""
+    parsed = chatbot_intent(question, stock_names)
+    intent, stock, bucket = parsed["intent"], parsed["stock"], parsed["bucket"]
+    examples = " · ".join(f'"{s}"' for s in CHATBOT_SUGGESTIONS)
+    if intent == "help":
+        return ("저는 대시보드가 계산한 실제 데이터로만 답하는 규칙형 챗봇이에요. "
+                "예를 들어 이렇게 물어보세요:\n\n"
+                + "\n".join(f"- {s}" for s in CHATBOT_SUGGESTIONS)
+                + "\n\n종목명을 넣으면 추천·버킷·수급 데이터에서 찾아 답합니다. "
+                  "깊은 해석은 아래 '덕칠이(Muse)에게 물어보기' 스냅샷을 "
+                  "Muse 채팅에 붙여넣어 주세요.")
+    if not brief:
+        return ("아직 오늘 데이터를 조회하지 않았어요. 질문을 다시 보내거나 "
+                "아래 데이터 불러오기 버튼을 누르면 데일리 자료(지수·레짐·"
+                "추천·백테스트·실수급)를 조회해서 답할게요.")
+    footer = (f"\n\n---\n조회 시각 {brief.get('fetched_at', '—')} KST · "
+              f"지수 {brief.get('index_asof', '기준일 미상')} · "
+              "출처: Yahoo Finance · FinanceDataReader(FRED) · 네이버 금융(실수급) · "
+              "투자 자문이 아닙니다.")
+    if intent == "regime":
+        score = brief.get("regime_score")
+        if score is None:
+            return "레짐 점수를 계산하지 못했어요. 잠시 후 다시 조회해 주세요." + footer
+        lines = [f"오늘 매크로 레짐은 **{_chat_num(score, 1)}점 — "
+                 f"{brief.get('regime_label', '판단 불가')}**예요. "
+                 "50이 중립, 높을수록 Risk-On, 낮을수록 Risk-Off입니다."]
+        top = brief.get("regime_top") or []
+        if top:
+            lines.append("\n가장 크게 작용한 요인(기여도가 음수면 Risk-Off 쪽):")
+            for lab, contrib, z in top:
+                lines.append(f"- {lab}: 기여 {_chat_num(contrib, 2, sign=True)}, "
+                             f"z-score {_chat_num(z, 2, sign=True)}")
+        lines.append(f"\n레짐 팩터 {brief.get('regime_asof', '기준일 미상')} 기준이에요. "
+                     "팩터 10개의 전체 기여도와 히스토리는 글로벌 비교 탭에서 "
+                     "확인하세요.")
+        return "\n".join(lines) + footer
+    if intent == "market":
+        idx = _chat_df(brief, "index_rows")
+        if idx.empty:
+            return "지수 데이터를 불러오지 못했어요. 잠시 후 다시 조회해 주세요." + footer
+        lines = ["오늘 시장 한눈에요. 카드마다 기준일이 다를 수 있어요 "
+                 "(미국 지수는 한국보다 하루 전 종가일 수 있음)."]
+        for _, r in idx.iterrows():
+            lines.append(f"- {r['자산']}: {_chat_num(r.get('현재값'))} "
+                         f"({_chat_num(r.get('전일 대비(%)'), 2, sign=True)}%, "
+                         f"{asof_label(r.get('기준일'))})")
+        if brief.get("regime_score") is not None:
+            lines.append(f"\n매크로 레짐은 {_chat_num(brief['regime_score'], 1)}점 — "
+                         f"{brief.get('regime_label', '')}예요.")
+        return "\n".join(lines) + footer
+    if intent == "picks":
+        buckets = brief.get("buckets") or {}
+        if bucket and bucket in buckets:
+            b = buckets[bucket]
+            picks_b = b.get("picks")
+            lines = [f"**{bucket} 버킷** — {b.get('rule', '')}"]
+            if picks_b is None or picks_b.empty:
+                lines.append("이 버킷의 추천 종목을 계산하지 못했어요.")
+            else:
+                lines += [_chat_pick_line(r, "버킷 점수")
+                          for _, r in picks_b.iterrows()]
+            return "\n".join(lines) + footer
+        lines = ["오늘의 추천 종목 Top 10이에요. 점수 = 모멘텀(30) + 수급(30) + "
+                 "밸류에이션(20) + 레짐 적합(20)입니다."]
+        for market, key in (("🇺🇸 미국", "picks_us"), ("🇰🇷 한국", "picks_kr")):
+            dfp = _chat_df(brief, key)
+            lines.append(f"\n**{market} 상위 {len(dfp)}개**")
+            if dfp.empty:
+                lines.append("- 추천 종목을 계산하지 못했어요.")
+            else:
+                lines += [_chat_pick_line(r) for _, r in dfp.iterrows()]
+        lines.append("\n버킷별로 보려면 \"기술적 버킷 추천 왜 뽑혔어?\"처럼 "
+                     "물어보세요.")
+        return "\n".join(lines) + footer
+    if intent == "backtest":
+        buckets = brief.get("buckets") or {}
+        names = [bucket] if bucket in buckets else list(buckets)
+        if not names:
+            return "백테스트 데이터를 계산하지 못했어요." + footer
+        lines = ["버킷 백테스트 요약이에요. 같은 규칙으로 월말 리밸런싱, "
+                 "동일 비중 상위 5종목, 벤치마크는 S&P500 50% + KOSPI 50%입니다."]
+        for name in names:
+            bt = (buckets.get(name) or {}).get("backtest")
+            if bt is None:
+                lines.append(f"\n**{name} 버킷**: 데이터 부족으로 계산하지 못했어요.")
+                continue
+            stt = bt.get("stats") or {}
+            lines.append(
+                f"\n**{name} 버킷** ({bt.get('start', '—')} ~ {bt.get('end', '—')}, "
+                f"{bt.get('months', 0)}개월)")
+            lines.append(
+                f"- 누적 수익률 {_chat_frac_pct(stt.get('total_return'))} · "
+                f"CAGR {_chat_frac_pct(stt.get('cagr'))} · "
+                f"샤프 {_chat_num(stt.get('sharpe'))} · "
+                f"MDD {_chat_frac_pct(stt.get('mdd'))}")
+            lines.append(
+                f"- 승률 근거: 승리 {stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
+                f"= {_chat_num(stt.get('월간 승률(%)'), 0)}% "
+                "(버킷 수익률이 양수인 보유 기간 비율)")
+            if not _chat_is_nan(stt.get("벤치마크 누적 수익률")):
+                lines.append(
+                    f"- 벤치마크 누적 {_chat_frac_pct(stt.get('벤치마크 누적 수익률'))} · "
+                    f"초과 {_chat_num(stt.get('초과 누적(%p)'), 1, sign=True)}%p")
+            monthly = bt.get("monthly_detail")
+            if monthly is not None and not monthly.empty and \
+                    "버킷 수익률(%)" in monthly.columns:
+                best = monthly.loc[monthly["버킷 수익률(%)"].idxmax()]
+                worst = monthly.loc[monthly["버킷 수익률(%)"].idxmin()]
+                lines.append(
+                    f"- 가장 좋았던 기간 {best['보유 시작일']}~{best['보유 종료일']} "
+                    f"{_chat_num(best['버킷 수익률(%)'], 1, sign=True)}%, "
+                    f"가장 나빴던 기간 {worst['보유 시작일']}~{worst['보유 종료일']} "
+                    f"{_chat_num(worst['버킷 수익률(%)'], 1, sign=True)}%")
+            if bt.get("holdings_last"):
+                lines.append(f"- 마지막 리밸런싱 보유: {', '.join(bt['holdings_last'])}")
+        lines.append("\n한계: 거래비용·세금·슬리피지 미반영, 현재 유니버스 기준이라 "
+                     "생존 편향이 있고, 과거 성과가 미래 수익을 보장하지 않습니다. "
+                     "리밸런싱 기록 전체는 데일리 탭 버킷 상세보기에서 CSV로 "
+                     "받을 수 있어요.")
+        return "\n".join(lines) + footer
+    if intent == "flow":
+        if flow_row is not None:
+            lines = [f"**{stock or '해당 종목'}** 외국인·기관 실수급이에요 "
+                     "(네이버 금융 매매동향, 금액은 순매수 주식수 × 종가 추정)."]
+            lines += _chat_flow_lines(flow_row)
+            return "\n".join(lines) + footer
+        check = _chat_df(brief, "kr_flow_check")
+        if stock and not check.empty and "종목" in check.columns:
+            hit = check[check["종목"] == stock]
+            if not hit.empty:
+                lines = [f"**{stock}** 외국인·기관 실수급이에요 "
+                         "(네이버 금융 매매동향, 금액은 종가 기준 추정)."]
+                lines += _chat_flow_lines(hit.iloc[0])
+                return "\n".join(lines) + footer
+        if stock:
+            return (f"{stock}의 실수급 데이터를 아직 조회하지 못했어요. "
+                    "미국 종목은 네이버 실수급이 없고, 한국 종목은 조회에 "
+                    "실패했을 수 있어요. 글로벌 비교 탭의 투자자별 수급 "
+                    "조회로 따로 확인해 주세요.") + footer
+        if check.empty:
+            return ("한국 추천 종목의 실수급을 조회하지 못했어요. "
+                    "\"삼성전자 수급 어때?\"처럼 종목명을 넣어 물어보세요.") + footer
+        lines = ["한국 추천 종목의 외국인·기관 실수급 교차확인이에요 "
+                 "(최근 5거래일, 네이버 금융, 금액은 종가 기준 추정)."]
+        for _, r in check.iterrows():
+            lines.append(
+                f"- **{r['종목']}**: {r.get('판정(최근5일)', '판정 불가')} · "
+                f"외국인 {_chat_eok(r.get('외국인 5일 추정금액(억원)'))} · "
+                f"기관 {_chat_eok(r.get('기관 5일 추정금액(억원)'))} "
+                f"(기준일 {r.get('기준일', '—')})")
+        return "\n".join(lines) + footer
+    if intent == "stock" and stock:
+        lines = [f"**{stock}**에 대해 대시보드 데이터에서 찾은 내용이에요."]
+        found = False
+        for key in ("picks_us", "picks_kr"):
+            dfp = _chat_df(brief, key)
+            if not dfp.empty and "종목" in dfp.columns:
+                hit = dfp[dfp["종목"] == stock]
+                if not hit.empty:
+                    r = hit.iloc[0]
+                    found = True
+                    lines.append(f"\n오늘의 추천 Top 10에 들어 있어요 "
+                                 f"(데일리 점수 {_chat_num(r.get('데일리 점수'), 1)}점, "
+                                 f"1개월 {_chat_num(r.get('1개월(%)'), 1, sign=True)}%, "
+                                 f"3개월 {_chat_num(r.get('3개월(%)'), 1, sign=True)}%).")
+                    lines.append(_chat_pick_line(r))
+        for bname, b in (brief.get("buckets") or {}).items():
+            picks_b = (b or {}).get("picks")
+            if picks_b is not None and not picks_b.empty and \
+                    "종목" in picks_b.columns:
+                hit = picks_b[picks_b["종목"] == stock]
+                if not hit.empty:
+                    found = True
+                    lines.append(f"\n{bname} 버킷 추천에도 들어 있어요.")
+                    lines.append(_chat_pick_line(hit.iloc[0], "버킷 점수"))
+        check = _chat_df(brief, "kr_flow_check")
+        if flow_row is not None:
+            found = True
+            lines.append("\n외국인·기관 실수급(네이버 금융):")
+            lines += _chat_flow_lines(flow_row)
+        elif not check.empty and "종목" in check.columns:
+            hit = check[check["종목"] == stock]
+            if not hit.empty:
+                found = True
+                lines.append("\n외국인·기관 실수급(네이버 금융):")
+                lines += _chat_flow_lines(hit.iloc[0])
+        for key, label in (("movers_up", "급등"), ("movers_down", "급락")):
+            mv = _chat_df(brief, key)
+            if not mv.empty and "종목" in mv.columns:
+                hit = mv[mv["종목"] == stock]
+                if not hit.empty:
+                    found = True
+                    r = hit.iloc[0]
+                    lines.append(f"\n오늘 유니버스 {label} 종목이에요: "
+                                 f"{_chat_num(r.get('현재값'))} "
+                                 f"({_chat_num(r.get('전일 대비(%)'), 2, sign=True)}%, "
+                                 f"{asof_label(r.get('기준일'))}).")
+        if not found:
+            lines.append("\n오늘 추천·버킷·수급·급등락 데이터에는 이 종목이 없어요. "
+                         "데일리 유니버스(미국·한국 대형주 각 15개) 밖 종목이거나 "
+                         "오늘 상위권에 들지 못한 경우예요. 기술적 분석 탭에서 "
+                         "종목명을 넣어 직접 확인하거나, 아래 스냅샷으로 "
+                         "덕칠이(Muse)에게 물어보세요.")
+        return "\n".join(lines) + footer
+    return ("그 질문은 대시보드 데이터만으로는 답할 수 없어요. 지어내지 않을게요. "
+            f"예를 들어 {examples}처럼 물어보시거나, 아래 '덕칠이(Muse)에게 "
+            "물어보기' 스냅샷을 Muse 채팅에 붙여넣어 주세요.") + footer
+
+def chatbot_context_text(question, brief) -> str:
+    """Muse 채팅(덕칠이)에 붙여넣을 스냅샷 텍스트. 현재 대시보드
+    계산값과 사용자 질문을 묶어 맥락이 그대로 이어지게 한다."""
+    lines = ["[PB 대시보드 스냅샷 — 덕칠이에게 질문]",
+             "아래는 내 PB 투자 대시보드가 방금 계산한 실제 데이터야. "
+             "이 스냅샷을 근거로 답해줘. 수치에는 출처와 기준일을 명시하고, "
+             "스냅샷에 없는 내용은 모른다고 말해줘. 투자 자문이 아님을 전제로 해줘."]
+    if not brief:
+        lines.append("\n(아직 데일리 데이터를 조회하지 않은 상태)")
+    else:
+        lines.append(f"\n조회 시각: {brief.get('fetched_at', '—')} KST · "
+                     f"지수 {brief.get('index_asof', '기준일 미상')} · "
+                     f"레짐 팩터 {brief.get('regime_asof', '기준일 미상')} · "
+                     f"추천 가격 {brief.get('picks_asof', '기준일 미상')}")
+        idx = _chat_df(brief, "index_rows")
+        if not idx.empty:
+            lines.append("\n## 주요 지수·매크로")
+            for _, r in idx.iterrows():
+                lines.append(f"- {r['자산']}: {_chat_num(r.get('현재값'))} "
+                             f"({_chat_num(r.get('전일 대비(%)'), 2, sign=True)}%, "
+                             f"{asof_label(r.get('기준일'))})")
+        if brief.get("regime_score") is not None:
+            lines.append(f"\n## 매크로 레짐\n- {_chat_num(brief['regime_score'], 1)}점 "
+                         f"— {brief.get('regime_label', '')} (50 중립)")
+            for lab, contrib, z in (brief.get("regime_top") or []):
+                lines.append(f"- 주요 요인 {lab}: 기여 "
+                             f"{_chat_num(contrib, 2, sign=True)}, z "
+                             f"{_chat_num(z, 2, sign=True)}")
+        for market, key in (("미국", "picks_us"), ("한국", "picks_kr")):
+            dfp = _chat_df(brief, key)
+            if not dfp.empty:
+                lines.append(f"\n## 오늘의 추천 종목 ({market})")
+                lines += [_chat_pick_line(r) for _, r in dfp.iterrows()]
+        check = _chat_df(brief, "kr_flow_check")
+        if not check.empty:
+            lines.append("\n## 한국 추천 실수급 교차확인 (네이버 금융, 최근 5일 추정금액)")
+            for _, r in check.iterrows():
+                lines.append(
+                    f"- {r['종목']}: {r.get('판정(최근5일)', '판정 불가')} · "
+                    f"외국인 {_chat_eok(r.get('외국인 5일 추정금액(억원)'))} · "
+                    f"기관 {_chat_eok(r.get('기관 5일 추정금액(억원)'))} · "
+                    f"{r.get('교차확인', '')} (기준일 {r.get('기준일', '—')})")
+        buckets = brief.get("buckets") or {}
+        if buckets:
+            lines.append("\n## 전략 버킷 + 백테스트 요약")
+            for name, b in buckets.items():
+                picks_b = (b or {}).get("picks")
+                pick_names = (", ".join(picks_b["종목"].tolist())
+                              if picks_b is not None and not picks_b.empty
+                              and "종목" in picks_b.columns else "—")
+                bt = (b or {}).get("backtest")
+                if bt is None:
+                    lines.append(f"- {name} 버킷 추천: {pick_names} · 백테스트 계산 실패")
+                    continue
+                stt = bt.get("stats") or {}
+                lines.append(
+                    f"- {name} 버킷 추천: {pick_names} · 백테스트 "
+                    f"{bt.get('start', '—')}~{bt.get('end', '—')} 누적 "
+                    f"{_chat_frac_pct(stt.get('total_return'))}, CAGR "
+                    f"{_chat_frac_pct(stt.get('cagr'))}, 샤프 "
+                    f"{_chat_num(stt.get('sharpe'))}, MDD "
+                    f"{_chat_frac_pct(stt.get('mdd'))}, 승률 "
+                    f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
+                    "(거래비용·세금 미반영, 생존 편향 있음)")
+        if brief.get("failed"):
+            lines.append(f"\n조회 실패로 제외된 항목: {', '.join(brief['failed'])}")
+    lines.append(f"\n## 내 질문\n{str(question or '').strip() or '(질문을 적어주세요)'}")
+    return "\n".join(lines)
+
+# ============================================================
 # 3. 탭 구성
 # ============================================================
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
     "기술적 분석", "글로벌 비교", "섹터 밸류에이션", "포트폴리오",
     "배당 트래커", "퀀트 스크리너", "파생 관제", "ETF 왝더독", "📅 데일리",
+    "🤖 덕칠이 챗봇",
 ])
 
 # ---------------- [탭 1] 기술적 분석 ----------------
@@ -4708,6 +5122,102 @@ with tab9:
                if d is not None and not d.empty]
         download_csv(pd.concat(_dl, ignore_index=True) if _dl else pd.DataFrame(),
                      "📥 데일리 추천 종목 CSV", "daily_picks.csv")
+
+# ---------------- [탭 10] 덕칠이 챗봇 ----------------
+with tab10:
+    st.markdown("### 🤖 덕칠이 챗봇 — 대시보드 데이터로 답합니다")
+    st.markdown('<p class="section-note">이 챗봇은 LLM이 아니라 대시보드가 계산한 '
+                '실제 데이터(데일리 지수·레짐·추천·버킷 백테스트·네이버 실수급)에 '
+                '근거해 규칙으로 답합니다. Muse 대화 에이전트(덕칠이) 본인이 '
+                '이 안에 들어 있는 것은 아니에요. 깊은 해석은 아래 스냅샷을 '
+                'Muse 채팅에 붙여넣어 이어가세요. 투자 자문이 아닙니다.</p>',
+                unsafe_allow_html=True)
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = [{
+            "role": "assistant",
+            "content": ("안녕하세요. 오늘 시장·레짐·추천 종목·백테스트·종목 수급을 "
+                        "대시보드 계산 데이터로 답해 드릴게요. 아래 추천 질문을 "
+                        "누르거나 직접 물어보세요. 첫 질문 때 데일리 자료를 "
+                        "조회합니다(1시간 캐시)."),
+        }]
+    for _msg in st.session_state["chat_messages"]:
+        with st.chat_message(_msg["role"]):
+            st.markdown(_msg["content"])
+    st.markdown("**추천 질문**")
+    _sug_cols = st.columns(3)
+    _pending_q = None
+    for _i, _sug in enumerate(CHATBOT_SUGGESTIONS):
+        if _sug_cols[_i % 3].button(_sug, key=f"t10_sug_{_i}"):
+            _pending_q = _sug
+    _typed_q = st.chat_input("예: 삼성전자 수급 어때? / 백테스트 승률 근거 보여줘",
+                             key="t10_input")
+    _question = _typed_q or _pending_q
+    if _question:
+        st.session_state["chat_messages"].append(
+            {"role": "user", "content": _question})
+        st.session_state["chat_last_question"] = _question
+        with st.spinner("데일리 자료 조회·답변 생성 중... (캐시가 있으면 바로 답합니다)"):
+            _brief = fetch_daily_briefing(BACKTEST_CACHE_VERSION)
+            _stock_names = (DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+                            + list(KR_CODE_MAP.keys()))
+            _parsed = chatbot_intent(_question, _stock_names)
+            _flow_row = None
+            _stock = _parsed.get("stock")
+            # 한국 종목 수급 질문인데 데일리 교차확인 표에 없으면 그 종목만
+            # 네이버 실수급을 따로 조회한다(1시간 캐시). 미국 종목은 해당 없음.
+            if _stock and _stock in KR_CODE_MAP and \
+                    _parsed["intent"] in ("flow", "stock"):
+                _check = _brief.get("kr_flow_check")
+                _in_check = (_check is not None and not _check.empty
+                             and "종목" in _check.columns
+                             and (_check["종목"] == _stock).any())
+                if not _in_check:
+                    _tbl, _failed = fetch_investor_flows((_stock,))
+                    if _tbl is not None and not _tbl.empty:
+                        _flow_row = _tbl.iloc[0].to_dict()
+            _answer = chatbot_answer(_question, _brief, flow_row=_flow_row,
+                                     stock_names=_stock_names)
+        st.session_state["chat_messages"].append(
+            {"role": "assistant", "content": _answer})
+        st.rerun()
+    _cc1, _cc2 = st.columns(2)
+    with _cc1:
+        if st.button("챗봇 데이터 불러오기 (데일리 조회)", key="t10_load"):
+            with st.spinner("데일리 자료 조회 중..."):
+                _brief = fetch_daily_briefing(BACKTEST_CACHE_VERSION)
+            st.session_state["chat_messages"].append({
+                "role": "assistant",
+                "content": chatbot_answer("오늘 시장 한줄 요약해줘", _brief,
+                                          stock_names=DAILY_UNIVERSE_US
+                                          + DAILY_UNIVERSE_KR),
+            })
+            st.rerun()
+    with _cc2:
+        if st.button("대화 초기화", key="t10_clear"):
+            st.session_state.pop("chat_messages", None)
+            st.session_state.pop("chat_snapshot", None)
+            st.rerun()
+    # Muse 연동: 스냅샷+질문을 복사해 덕칠이 채팅에 붙여넣는다.
+    # 딥링크는 확실하지 않아 만들지 않는다.
+    with st.expander("🔗 덕칠이(Muse)에게 물어보기 — 현재 스냅샷 복사해서 붙여넣기"):
+        st.markdown("현재 대시보드 계산값(기준일·레짐·주요 지수·추천종목·"
+                    "버킷 백테스트 요약·실수급)과 질문을 한 텍스트로 묶어 드립니다. "
+                    "아래 텍스트를 복사해 Muse 채팅(덕칠이)에 붙여넣으면 "
+                    "맥락이 그대로 이어져요.")
+        _claude_q = st.text_input(
+            "덕칠이에게 물을 질문",
+            value=st.session_state.get("chat_last_question", ""),
+            key="t10_claude_q")
+        if st.button("스냅샷 텍스트 생성", key="t10_snapshot_btn"):
+            with st.spinner("스냅샷 생성 중... (데일리 자료 조회, 1시간 캐시)"):
+                _brief = fetch_daily_briefing(BACKTEST_CACHE_VERSION)
+            st.session_state["chat_snapshot"] = chatbot_context_text(
+                _claude_q, _brief)
+        if st.session_state.get("chat_snapshot"):
+            st.code(st.session_state["chat_snapshot"], language="markdown")
+            st.caption("위 텍스트 전체를 복사해 Muse 채팅에 붙여넣으세요. "
+                       "스냅샷 수치는 생성 시점 기준이며, 투자 자문이 아닙니다.")
+
 
 st.markdown("---")
 st.caption("본 대시보드는 투자 자문이 아닙니다. 데이터 지연·오류가 있을 수 있으며, 탭 7의 투자자별 포지션 영역은 시뮬레이션이며, 수급 지표는 가격·거래량 기반 프록시입니다. 최종 투자 판단과 책임은 투자자 본인에게 있습니다.")
