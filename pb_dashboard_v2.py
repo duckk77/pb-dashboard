@@ -228,11 +228,35 @@ st.markdown(
         [data-testid="stDataFrame"] { font-size:12px; }
         .insight { font-size:13px; padding:11px 12px; }
         .section-note { font-size:12.5px; }
+        /* 탭 10개가 줄바꿈으로 화면을 먹지 않게 한 줄 가로 스크롤로 */
+        .stTabs [data-baseweb="tab-list"] {
+            flex-wrap:nowrap; overflow-x:auto; overflow-y:hidden;
+            -webkit-overflow-scrolling:touch; padding-bottom:4px;
+        }
+        .stTabs [data-baseweb="tab"] { flex:0 0 auto; }
+        .stTabs [data-baseweb="tab"] p { white-space:nowrap; }
+        /* 차트·표·입력·버튼이 든 열은 한 줄 전체 폭으로 쌓는다.
+           예전 규칙은 [1,4] 레이아웃도 50/50으로 눌러 차트가 반쪽이 됐다.
+           지표 카드 열만 2열(위 규칙)을 유지한다. */
+        [data-testid="stHorizontalBlock"] > [data-testid="column"]:has(
+            [data-testid="stPlotlyChart"], [data-testid="stDataFrame"],
+            [data-testid="stSelectbox"], [data-testid="stMultiSelect"],
+            [data-testid="stRadio"], [data-testid="stSlider"],
+            [data-testid="stTextInput"], [data-testid="stDateInput"],
+            [data-testid="stButton"], [data-testid="stDownloadButton"]) {
+            min-width:100%; flex:1 1 100%;
+        }
+        /* 터치 대상 최소 높이와 iOS 입력 확대 방지 */
+        .stButton > button, .stDownloadButton > button { min-height:44px; }
+        [data-testid="stExpander"] summary { min-height:44px; }
+        [data-testid="stChatInput"] textarea,
+        [data-testid="stTextInput"] input { font-size:16px; }
+        [data-testid="stChatMessage"] { padding:10px 12px; font-size:14px; }
     }
     </style>
     <div class="hero">
       <h1>◆ PB 전문 투자 대시보드 <span class="gold">— Private View</span></h1>
-      <p>기술적 분석 · 글로벌 매크로 비교 · 밸류에이션 · 포트폴리오 · 배당 · 퀀트 스크리너 · 파생 관제 · ETF 수급 · 데일리 브리핑</p>
+      <p>기술적 분석 · 글로벌 매크로 비교 · 밸류에이션 · 포트폴리오 · 배당 · 퀀트 스크리너 · 파생 관제 · ETF 수급 · 데일리 브리핑 · 덕칠이 챗봇</p>
     </div>
     """,
     unsafe_allow_html=True,
