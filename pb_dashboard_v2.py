@@ -1524,6 +1524,25 @@ def _bucket_score_window(bucket: str, window: pd.DataFrame,
         return score, reasons, cautions
     return 0.0, [], ["알 수 없는 버킷"]
 
+# 백테스트 상세보기용 규칙 설명. 점수 산식은 위 bucket_*_score 함수와
+# 같은 내용을 사람이 검증할 수 있게 적은 것이다. 산식을 바꾸면 여기도 바꿀 것.
+BUCKET_RULE_DETAIL = {
+    "기술적": ("점수 100점 = 1개월 수익률 40점(-10%→0점, +15%→40점 선형) + "
+               "3개월 수익률 25점(-20%→0점, +30%→25점) + 20일 이평 위 8점 + "
+               "60일 이평 위 7점 + RSI 20점(40~70이면 20점, 70 초과·30 미만이면 5점, "
+               "그 외 12점). 데이터 65거래일 미만이면 0점."),
+    "시황": ("점수 100점 = 수급 70점(CMF20 양수 17~25점, MFI14 40~70이면 20점, "
+             "거래량 20일 평균 대비 1배 초과 10점·1.5배 초과 15점, OBV 상승 10점) + "
+             "레짐 적합 30점. 백테스트에서는 리밸런싱 시점의 과거 레짐 점수"
+             "(탭2와 같은 10개 팩터, 252일 z-score)를 써서 Risk-Off(<45)면 "
+             "저변동성·배당, Risk-On(≥55)이면 모멘텀에 가점한다. 오늘의 추천은 "
+             "현재 레짐 점수를 쓴다."),
+    "매크로": ("종목 수익률을 매크로 5개(미국 10년물 금리·달러 인덱스·VIX·WTI 선물·"
+               "반도체 SOX) 변화에 각각 단변량 회귀해 베타를 구하고, R²≥0.05인 "
+               "매크로만 남긴다. 기대 수익률 = Σ 베타 × 최근 20일 매크로 변화(%p), "
+               "점수 = 50 + 5 × 기대 수익률(-10%p→0점, +10%p→100점)."),
+}
+
 def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
                     regime_scores: pd.Series | None = None,
                     benchmark: pd.Series | None = None,
@@ -1534,8 +1553,14 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
       다음 달 말까지 동일 비중으로 보유한다 (미래 데이터 사용 금지).
     - 비용·세금·슬리피지는 미반영, 생존 편향 있음(현재 유니버스 기준).
     - 반환: {"start","end","months","stats","equity"(정규화 100),
-      "benchmark_equity", "holdings_last"} — 데이터가 1년 미만이면 None.
-    - stats는 perf_stats + 월간 승률. 벤치마크가 없으면 stats만 낸다."""
+      "benchmark_equity", "holdings_last", "detail", "monthly_detail",
+      "universe", "n_holdings"} — 데이터가 1년 미만이면 None.
+    - detail은 리밸런싱×보유 종목 기록(점수·비중·종목 기간수익률·기여도),
+      monthly_detail은 보유 기간별 버킷/벤치마크 수익률과 누적값이다.
+      기여도는 일별 (전일 누적비율 × 비중 × 종목 수익률) 합이라
+      종목별 기여도 합이 포트폴리오 기간수익률과 정확히 일치한다.
+    - stats는 perf_stats + 월간 승률. 승률·누적 수익률은 첫 보유 기간을
+      포함해 계산한다(예전엔 월말 리샘플링 때문에 첫 기간이 빠졌다)."""
     names = [k for k, v in (ohlcv or {}).items()
              if v is not None and not v.empty and "Close" in v.columns]
     if len(names) < 3:
@@ -1558,7 +1583,25 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
     if len(month_ends) < 7:
         return None
     rets = prices.pct_change()
+    bench_s = None
+    if benchmark is not None:
+        _b = pd.Series(benchmark).dropna().astype(float).sort_index()
+        bench_s = _b if len(_b) >= 60 else None
+
+    def _bench_ret(d0, d1):
+        """벤치마크 기간수익률: d0 이전 마지막 값 -> d1 이전 마지막 값."""
+        if bench_s is None:
+            return np.nan
+        p0 = bench_s.index.searchsorted(d0, side="right")
+        p1 = bench_s.index.searchsorted(d1, side="right")
+        if p0 == 0 or p1 == 0:
+            return np.nan
+        v0, v1 = float(bench_s.iloc[p0 - 1]), float(bench_s.iloc[p1 - 1])
+        return v1 / v0 - 1 if v0 else np.nan
+
     equity_parts, holdings_last, cur = [], [], 100.0
+    detail_rows, monthly_rows = [], []
+    bench_cum, first_rdate = 100.0, None
     # 정렬된 프레임과 위치 인덱스를 미리 준비해 월말마다 boolean 마스크
     # (.loc[index <= 날짜])를 반복하지 않는다. 매크로 윈도우도 종목마다
     # 다시 만들지 않고 월말에 한 번만 만든다(예전엔 종목 루프 안에 있었다).
@@ -1593,25 +1636,85 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         w = seg.notna().div(seg.notna().sum(axis=1), axis=0).fillna(0)
         port_ret = (seg.fillna(0) * w).sum(axis=1)
         seg_equity = cur * (1 + port_ret).cumprod()
-        cur = float(seg_equity.iloc[-1])
+        cur_before, cur = cur, float(seg_equity.iloc[-1])
         equity_parts.append(seg_equity)
+        if first_rdate is None:
+            first_rdate = window_end
+        port_period_ret = cur / cur_before - 1
+        bench_period_ret = _bench_ret(window_end, nxt)
+        if not np.isnan(bench_period_ret):
+            bench_cum *= (1 + bench_period_ret)
+        # 기여도: 일별 전일 누적비율 × 비중 × 종목 수익률의 합.
+        # 종목별 기여도를 더하면 포트폴리오 기간수익률과 정확히 같다.
+        prev_ratio = (seg_equity / cur_before).shift(1).fillna(1.0)
+        contrib = (seg.fillna(0) * w).mul(prev_ratio, axis=0).sum()
+        for rank, k in enumerate(top, start=1):
+            stock_ret = float((1 + seg[k].dropna()).prod() - 1) \
+                if seg[k].notna().any() else np.nan
+            detail_rows.append({
+                "리밸런싱일": str(window_end.date()),
+                "보유 종료일": str(seg.index[-1].date()),
+                "순위": rank, "종목": k,
+                "버킷 점수": round(float(scores[k]), 1),
+                "비중(%)": round(100.0 / len(top), 1),
+                "종목 기간수익률(%)": round(stock_ret * 100, 2)
+                if not np.isnan(stock_ret) else np.nan,
+                "기여도(%p)": round(float(contrib[k]) * 100, 2),
+                "포트폴리오 기간수익률(%)": round(port_period_ret * 100, 2),
+                "벤치마크 기간수익률(%)": round(bench_period_ret * 100, 2)
+                if not np.isnan(bench_period_ret) else np.nan,
+                "리밸런싱 시점 레짐": round(rs, 1) if rs is not None else np.nan,
+            })
+        monthly_rows.append({
+            "리밸런싱일": str(window_end.date()),
+            "보유 시작일": str(seg.index[0].date()),
+            "보유 종료일": str(seg.index[-1].date()),
+            "보유 종목": ", ".join(top),
+            "버킷 수익률(%)": round(port_period_ret * 100, 2),
+            "벤치마크 수익률(%)": round(bench_period_ret * 100, 2)
+            if not np.isnan(bench_period_ret) else np.nan,
+            "초과 수익률(%p)": round((port_period_ret - bench_period_ret) * 100, 2)
+            if not np.isnan(bench_period_ret) else np.nan,
+            "누적 버킷(시작=100)": round(cur, 2),
+            "누적 벤치마크(시작=100)": round(bench_cum, 2)
+            if bench_s is not None else np.nan,
+            "승패": "승" if port_period_ret > 0 else "패",
+        })
     equity = pd.concat(equity_parts) if equity_parts else pd.Series(dtype=float)
     if equity.empty or len(equity) < 60:
         return None
     equity = equity.rename("버킷")
     stats = perf_stats(equity, 252)
-    monthly = equity.resample("M").last().pct_change().dropna()
-    stats["월간 승률(%)"] = float((monthly > 0).mean() * 100) if len(monthly) else np.nan
-    stats["월 수"] = len(monthly)
+    # 누적 수익률은 시작값 100 기준. perf_stats는 첫날 수익률이 반영된
+    # 첫 값을 기준으로 잡아 첫날분이 빠지므로 여기서 바로잡는다.
+    total = float(equity.iloc[-1]) / 100.0 - 1
+    years_span = max(len(equity) / 252, 1 / 252)
+    stats["total_return"] = total
+    stats["cagr"] = (1 + total) ** (1 / years_span) - 1 if total > -1 else np.nan
+    # 승률은 보유 기간(리밸런싱->다음 리밸런싱) 단위, 첫 기간 포함.
+    period_rets = [r["버킷 수익률(%)"] for r in monthly_rows]
+    wins = sum(1 for r in period_rets if r > 0)
+    stats["월간 승률(%)"] = wins / len(period_rets) * 100 if period_rets else np.nan
+    stats["월 수"] = len(period_rets)
+    stats["승리 개월"] = wins
+    if bench_s is not None:
+        stats["벤치마크 누적 수익률"] = bench_cum / 100.0 - 1
+        stats["초과 누적(%p)"] = (total - (bench_cum / 100.0 - 1)) * 100
     bench_eq = None
-    if benchmark is not None:
-        b = pd.Series(benchmark).dropna().astype(float)
-        b = b.loc[(b.index >= equity.index[0]) & (b.index <= equity.index[-1])]
-        if len(b) >= 60:
-            bench_eq = (b / b.iloc[0] * 100).rename("벤치마크")
+    if bench_s is not None and first_rdate is not None:
+        # 버킷과 같은 기준일(첫 리밸런싱일) 값=100으로 정규화한다.
+        p0 = bench_s.index.searchsorted(first_rdate, side="right")
+        b = bench_s.loc[(bench_s.index > first_rdate)
+                        & (bench_s.index <= equity.index[-1])]
+        if p0 > 0 and len(b) >= 60:
+            bench_eq = (b / float(bench_s.iloc[p0 - 1]) * 100).rename("벤치마크")
     return {"start": str(prices.index[0].date()), "end": str(end.date()),
-            "months": len(month_ends) - 1, "stats": stats, "equity": equity,
-            "benchmark_equity": bench_eq, "holdings_last": holdings_last}
+            "months": len(monthly_rows), "stats": stats, "equity": equity,
+            "benchmark_equity": bench_eq, "holdings_last": holdings_last,
+            "detail": pd.DataFrame(detail_rows),
+            "monthly_detail": pd.DataFrame(monthly_rows),
+            "universe": sorted(closes), "n_holdings": n,
+            "first_rebalance": str(first_rdate.date()) if first_rdate is not None else None}
 
 def dividend_yield_pct(info: dict):
     """배당수익률을 % 단위로. 결측이면 NaN.
@@ -2721,8 +2824,16 @@ def _cached_bucket_backtest(bucket_name, day_key):
     계산 실패(None)는 예외로 올려 캐시에 남기지 않는다 — 일시적 조회
     실패가 6시간 동안 빈 백테스트로 굳는 것을 막기 위해서다."""
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
-    start = pd.Timestamp.now() - pd.Timedelta(days=3 * 365)
+    # 백테스트 구간은 3년이지만, 첫 리밸런싱 시점 점수(252일 윈도우)와
+    # 시황 버킷의 과거 레짐(252일 z-score)을 제대로 계산하려면 구간
+    # 시작 전 데이터가 필요하다. 예전엔 3년치만 받아 초기 몇 달은
+    # 데이터 부족으로 전 종목 0점(유니버스 순서대로 선정)이었다.
+    start = pd.Timestamp.now() - pd.Timedelta(days=3 * 365 + 450)
     names = universe + list(DAILY_BUCKET_MACRO.values()) + ["^GSPC", "^KS11"]
+    if bucket_name == "시황":
+        # 과거 레짐 점수용 팩터 (탭2 REGIME_FACTORS와 같은 구성)
+        names += [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"]
+        names += ["구리 선물 (Copper)"]
     fetched = {}
     with ThreadPoolExecutor(max_workers=16) as ex:
         futs = {ex.submit(fetch_data, n, start): n for n in dict.fromkeys(names)}
@@ -2742,7 +2853,25 @@ def _cached_bucket_backtest(bucket_name, day_key):
         bu = (b_frame["^GSPC"] / b_frame["^GSPC"].dropna().iloc[0]).rename("us")
         bk = (b_frame["^KS11"] / b_frame["^KS11"].dropna().iloc[0]).rename("kr")
         bench = pd.concat([bu, bk], axis=1).mean(axis=1)
-    bt = bucket_backtest(ohlcv, macro, bucket_name, None, bench, 5, 3)
+    regime_hist = None
+    if bucket_name == "시황":
+        factor_series = {}
+        for label, macro_key, sign, weight in REGIME_FACTORS:
+            if macro_key == "구리/금":
+                continue
+            d = fetched.get(macro_key)
+            if d is not None and not d.empty:
+                factor_series[label] = (pd.Series(d["Close"]).dropna(), sign, weight)
+        copper_d, gold_d = fetched.get("구리 선물 (Copper)"), fetched.get("금 선물 (Gold)")
+        if copper_d is not None and gold_d is not None:
+            ratio = (pd.Series(copper_d["Close"]) / pd.Series(gold_d["Close"])).dropna()
+            if len(ratio) >= 20:
+                factor_series["구리선물/금선물 비율"] = (ratio, +1, 0.9)
+        hist = regime_history_series(factor_series)
+        regime_hist = hist if hist is not None and not hist.empty else None
+    bt = bucket_backtest(ohlcv, macro, bucket_name, regime_hist, bench, 5, 3)
+    if bt is not None:
+        bt["regime_applied"] = regime_hist is not None
     if bt is None:
         raise ValueError(f"{bucket_name} 버킷 백테스트 데이터 부족")
     bt["computed_at"] = now_kst_str()
@@ -4493,6 +4622,47 @@ with tab9:
                 st.caption("백테스트 결과는 최대 6시간 캐시됩니다"
                            + (f" (계산 {bt['computed_at']} KST)" if bt.get("computed_at") else "")
                            + ". 오늘의 추천 종목은 1시간 캐시로 따로 갱신됩니다.")
+                # 상세보기: 계산 근거를 직접 검증할 수 있게 리밸런싱 기록을
+                # 전부 펼친다. 접힌 영역이라 기본 로딩에는 영향이 없다.
+                _detail = bt.get("detail")
+                _monthly = bt.get("monthly_detail")
+                with st.expander(f"🔍 {bname} 버킷 백테스트 상세보기 — 리밸런싱 기록·월별 수익률·계산 근거"):
+                    st.markdown("**규칙·점수 산식**")
+                    st.markdown(BUCKET_RULE_DETAIL.get(bname, ""))
+                    st.markdown(
+                        f"**방법** — 매월 말, 그날까지의 데이터만으로 유니버스 "
+                        f"{len(bt.get('universe', []))}종목의 점수를 계산해 상위 "
+                        f"{bt.get('n_holdings', 5)}종목을 동일 비중으로 다음 달 말까지 보유합니다. "
+                        f"첫 리밸런싱 {bt.get('first_rebalance', '—')}, 보유 기간 "
+                        f"{bt['months']}개, 데이터 기준일 {bt['end']} 종가까지. "
+                        "종목에 결측일이 있으면 그날은 보유 종목끼리 비중을 다시 나눕니다.")
+                    if bname == "시황" and not bt.get("regime_applied", True):
+                        st.caption("⚠️ 과거 레짐 점수를 계산하지 못해 이번 백테스트는 "
+                                   "레짐 적합을 중립으로 두고 계산했습니다.")
+                    st.markdown("**유니버스** — " + ", ".join(bt.get("universe", [])))
+                    st.markdown("**한계** — 거래비용·세금·슬리피지 미반영, 현재 유니버스 "
+                                "기준이라 생존 편향 있음, 배당 재투자 미반영(가격 수익률), "
+                                "과거 성과가 미래 수익을 보장하지 않습니다.")
+                    if _monthly is not None and not _monthly.empty:
+                        st.markdown(f"**월별(보유 기간별) 수익률** — 승률 "
+                                    f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
+                                    f"= {stt.get('월간 승률(%)', np.nan):.0f}% "
+                                    "(버킷 수익률이 양수인 기간 비율)")
+                        st.dataframe(_monthly, width="stretch", hide_index=True)
+                        download_csv(_monthly, f"📥 {bname} 버킷 월별 수익률 CSV",
+                                     f"backtest_{_bi}_monthly.csv")
+                    if _detail is not None and not _detail.empty:
+                        st.markdown("**리밸런싱 기록** — 종목별 기여도를 더하면 그 기간 "
+                                    "포트폴리오 수익률과 일치합니다.")
+                        _reb_dates = list(dict.fromkeys(_detail["리밸런싱일"]))
+                        _sel = st.selectbox("리밸런싱 날짜 선택 (전체는 아래 표·CSV)",
+                                            ["전체"] + _reb_dates[::-1],
+                                            key=f"t9_bt_detail_date_{_bi}")
+                        _show = _detail if _sel == "전체" else \
+                            _detail[_detail["리밸런싱일"] == _sel]
+                        st.dataframe(_show, width="stretch", hide_index=True)
+                        download_csv(_detail, f"📥 {bname} 버킷 리밸런싱 기록 CSV",
+                                     f"backtest_{_bi}_detail.csv")
         # 4) 오늘의 급등·급락 (같은 유니버스)
         st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 30종목 기준)")
         mc1, mc2 = st.columns(2)
