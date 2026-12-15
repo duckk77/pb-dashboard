@@ -2571,6 +2571,118 @@ def fetch_investor_flows(names: tuple):
             [n for n in names if n in failed])
 
 
+# ---------- 네이버 ETF 실데이터 (순유입·구성종목·괴리율) ----------
+# m.stock.naver.com/api/stock/{code}/etfAnalysis: 순자산총액·NAV·괴리율·
+# 누적 순유입(1일~1년)·상위 10개 구성종목 비중. 2026-12-15 이 VM(해외)에서
+# 주요 ETF 7개 전부 응답 200 확인 — KRX 구성내역이 클라우드에서 막혀도
+# 이 경로는 실데이터를 준다. 단 구성종목은 상위 10개까지만이라 전수
+# PDF와 다르며, 화면에 그 한계를 명시한다.
+def parse_naver_signed_amount_eok(value):
+    """네이버 금액 문자열('159억', '-4,018억', '2조 377억', '40.3억')
+    -> 억원 float(부호 유지). 파싱 불가하면 NaN.
+    parse_naver_market_value는 부호를 버리므로 순유입에는 쓰면 안 된다."""
+    if value is None:
+        return np.nan
+    s = str(value).replace(",", "").strip()
+    if s in ("", "-", "N/A"):
+        return np.nan
+    sign = -1.0 if s.startswith("-") else 1.0
+    total = parse_naver_market_value(s.lstrip("+-"))
+    if pd.isna(total):
+        return np.nan
+    return sign * total / 1e8
+
+
+def naver_etf_row(payload):
+    """etfAnalysis JSON -> ETF 실데이터 표 1행. 핵심값이 없으면 None."""
+    if not isinstance(payload, dict) or not payload.get("itemName"):
+        return None
+    inflow = payload.get("cumulativeNetInflowList") or {}
+    deviation = _naver_num(payload.get("deviationRate"))
+    if str(payload.get("deviationSign") or "").strip() == "-":
+        deviation = -abs(deviation) if pd.notna(deviation) else deviation
+    dividend = payload.get("dividend") or {}
+    return {
+        "ETF": payload.get("itemName"),
+        "코드": payload.get("itemCode"),
+        "기초지수": payload.get("etfBaseIndex"),
+        "순자산총액(억원)": parse_naver_signed_amount_eok(payload.get("totalNav")),
+        "시가총액(억원)": parse_naver_signed_amount_eok(payload.get("marketValue")),
+        "NAV(원)": _naver_num(payload.get("nav")),
+        "괴리율(%)": deviation,
+        "총보수(%)": _naver_num(payload.get("totalFee")),
+        "추적오차(%)": _naver_num(payload.get("chaseErrorRate")),
+        "순유입 1일(억원)": parse_naver_signed_amount_eok(
+            inflow.get("cumulativeNetInflow1d")),
+        "순유입 1주(억원)": parse_naver_signed_amount_eok(
+            inflow.get("cumulativeNetInflow1w")),
+        "순유입 1개월(억원)": parse_naver_signed_amount_eok(
+            inflow.get("cumulativeNetInflow1m")),
+        "순유입 3개월(억원)": parse_naver_signed_amount_eok(
+            inflow.get("cumulativeNetInflow3m")),
+        "배당수익률TTM(%)": _naver_num(dividend.get("dividendYieldTtm")),
+        "기준일": inflow.get("referenceDate")
+        or payload.get("returnPerformanceReferenceDate"),
+    }
+
+
+def naver_etf_top_holdings(payloads):
+    """etfAnalysis JSON 목록 -> 상위 구성종목 합산 표.
+
+    추정 보유액 = ETF 순자산총액 × 편입비중. 각 ETF 상위 10개까지만
+    공개되므로 실제 보유액의 하한에 가깝다(전수 아님). 현금·선물처럼
+    종목코드가 없는 항목과 비중이 '-'인 항목은 제외한다."""
+    agg = {}
+    for payload in payloads or []:
+        if not isinstance(payload, dict):
+            continue
+        nav_eok = parse_naver_signed_amount_eok(payload.get("totalNav"))
+        for item in payload.get("etfTop10MajorConstituentAssets") or []:
+            code = str(item.get("itemCode") or "").strip()
+            weight = _naver_num(item.get("etfWeight"))
+            if not code or pd.isna(weight) or weight <= 0:
+                continue
+            name = item.get("itemName") or code
+            entry = agg.setdefault(name, {
+                "종목명": name, "코드": code, "보유ETF수": 0,
+                "추정 보유액(억원)": 0.0, "최대 편입비중(%)": 0.0})
+            entry["보유ETF수"] += 1
+            if pd.notna(nav_eok):
+                entry["추정 보유액(억원)"] += nav_eok * weight / 100.0
+            entry["최대 편입비중(%)"] = max(entry["최대 편입비중(%)"], weight)
+    if not agg:
+        return pd.DataFrame()
+    df = pd.DataFrame(agg.values()).sort_values(
+        by="추정 보유액(억원)", ascending=False).reset_index(drop=True)
+    df.insert(0, "순위", range(1, len(df) + 1))
+    return df
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_naver_etf_analysis(codes: tuple):
+    """ETF 코드들의 네이버 실데이터 병렬 조회(1시간 캐시).
+    반환: (ETF 표, 구성종목 합산 표, 실패 코드 목록)."""
+    payloads, failed = {}, []
+    with ThreadPoolExecutor(max_workers=7) as ex:
+        futs = {ex.submit(_naver_get_json,
+                          f"https://m.stock.naver.com/api/stock/{c}/etfAnalysis"): c
+                for c in codes}
+        for fut in as_completed(futs):
+            c = futs[fut]
+            try:
+                payload = fut.result()
+            except Exception:
+                payload = None
+            if naver_etf_row(payload) is None:
+                failed.append(c)
+            else:
+                payloads[c] = payload
+    ordered = [payloads[c] for c in codes if c in payloads]
+    rows = [naver_etf_row(p) for p in ordered]
+    return (pd.DataFrame(rows), naver_etf_top_holdings(ordered),
+            [c for c in codes if c in failed])
+
+
 # 스크리너(탭6) 한국 종목 네이버 보완: 밸류에이션 행(네이버) -> 스크리너 행.
 # EV/EBITDA·이익성장률은 네이버에서 가져오지 않으므로 결측(NaN)으로 둔다
 # (없는 값을 지어내지 않는다). Fwd PER이 없으면 TTM PER로 대신 채우지 않는다
@@ -5080,15 +5192,60 @@ with tab8:
     # Cloud에서는 차단돼 날짜를 8번 탐색하느라 더 느렸다. 예전에는 탭을
     # 열지도 않았는데 매번 자동 실행됐다. 버튼을 눌러야 실행하고,
     # 결과는 1시간 캐시돼 다음 로딩은 바로 표시된다.
-    _t8_b1, _t8_b2 = st.columns(2)
+    _t8_b1, _t8_b2, _t8_b3 = st.columns(3)
     with _t8_b1:
         if st.button("KRX ETF 구성내역 조회", type="primary", key="t8_run_btn"):
             st.session_state["t8_run"] = True
     with _t8_b2:
+        # 네이버 ETF 실데이터: KRX가 막힌 클라우드에서도 순유입·구성종목
+        # 상위 10개를 실데이터로 볼 수 있다(프록시가 아님).
+        if st.button("네이버 ETF 실데이터 보기", key="t8_naver_btn"):
+            st.session_state["t8_naver"] = True
+    with _t8_b3:
         # KRX가 막힌 환경에서는 실패를 기다린 뒤에야 프록시를 볼 수 있었다.
         # 프록시만 바로 보는 경로를 따로 둔다(자동 실행은 안 해 로딩 유지).
         if st.button("ETF 수급 프록시 바로 보기", key="t8_proxy_btn"):
             st.session_state["t8_proxy"] = True
+    if st.session_state.get("t8_naver"):
+        st.markdown("#### 국내 ETF 실데이터 (네이버 금융)")
+        st.markdown('<p class="section-note">주요 국내 ETF 7개의 순자산총액·NAV 괴리율·'
+                    '누적 순유입과 상위 구성종목을 네이버 금융 실데이터로 봅니다. '
+                    '가격·거래량 프록시가 아닙니다.</p>', unsafe_allow_html=True)
+        _naver_etf_codes = ("069500", "102110", "229200", "091160",
+                            "305720", "132030", "261240")
+        with st.spinner("네이버 ETF 실데이터 조회 중... (병렬 조회)"):
+            _etf_df, _hold_df, _etf_failed = fetch_naver_etf_analysis(
+                _naver_etf_codes)
+        if _etf_df.empty:
+            st.warning("네이버 ETF 실데이터를 가져오지 못했습니다. "
+                       "프록시로 대신 채우지 않습니다. 잠시 후 다시 시도해 주세요.")
+        else:
+            if _etf_failed:
+                st.warning(f"일부 ETF 조회 실패({', '.join(_etf_failed)}) — "
+                           "성공한 ETF만 표시합니다.")
+            st.dataframe(_etf_df, width="stretch", hide_index=True)
+            _inflow_1m = _etf_df.dropna(subset=["순유입 1개월(억원)"])
+            if not _inflow_1m.empty:
+                _best = _inflow_1m.loc[_inflow_1m["순유입 1개월(억원)"].idxmax()]
+                _worst = _inflow_1m.loc[_inflow_1m["순유입 1개월(억원)"].idxmin()]
+                st.markdown(
+                    f"- 최근 1개월 순유입이 가장 큰 ETF: **{_best['ETF']}** "
+                    f"({_best['순유입 1개월(억원)']:+,.0f}억원)\n"
+                    f"- 가장 작은(유출) ETF: **{_worst['ETF']}** "
+                    f"({_worst['순유입 1개월(억원)']:+,.0f}억원)")
+            _asof = _etf_df["기준일"].dropna().iloc[0] if _etf_df["기준일"].notna().any() else "미상"
+            st.caption(f"출처: 네이버 금융 ETF 분석(etfAnalysis) · 기준일 {_asof} · "
+                       f"조회 {now_kst_str()} KST(1시간 캐시). 순유입은 네이버 집계 누적값이며, "
+                       "괴리율은 시장가와 NAV의 차이입니다.")
+            download_csv(_etf_df, "📥 ETF 실데이터 CSV", "etf_naver_real.csv")
+            if not _hold_df.empty:
+                st.markdown("#### 상위 구성종목 합산 (ETF 7개, 각 상위 10개 기준)")
+                st.dataframe(_hold_df.head(20), width="stretch", hide_index=True)
+                st.caption("추정 보유액 = ETF 순자산총액 × 편입비중. 네이버가 공개하는 "
+                           "각 ETF 상위 10개 구성종목만 합산한 값이라 전수 구성내역(KRX PDF)과 "
+                           "다르며, 실제 보유액보다 작게 나올 수 있습니다. 현금·선물 항목은 제외했습니다.")
+                download_csv(_hold_df, "📥 구성종목 합산 CSV", "etf_naver_holdings.csv")
+        st.markdown("---")
     df_pdf_master, df_top30_master = pd.DataFrame(), pd.DataFrame()
     used_date = None
     if st.session_state.get("t8_run"):
@@ -5107,7 +5264,8 @@ with tab8:
     elif not st.session_state.get("t8_proxy"):
         st.info("KRX 구성내역 조회는 ETF 30개와 전 종목 PDF를 조회해 첫 로딩이 깁니다. "
                 "위 버튼을 누르면 실행하고, 이후 1시간은 캐시로 바로 표시됩니다. "
-                "KRX가 막힌 환경이면 'ETF 수급 프록시 바로 보기'로 가격·거래량 프록시부터 볼 수 있습니다.")
+                "KRX가 막힌 환경이면 '네이버 ETF 실데이터 보기'로 순유입·구성종목 실데이터를, "
+                "'ETF 수급 프록시 바로 보기'로 가격·거래량 프록시를 볼 수 있습니다.")
 
     if not st.session_state.get("t8_run") and not st.session_state.get("t8_proxy"):
         pass
