@@ -4643,6 +4643,9 @@ with tab9:
                     st.markdown("**한계** — 거래비용·세금·슬리피지 미반영, 현재 유니버스 "
                                 "기준이라 생존 편향 있음, 배당 재투자 미반영(가격 수익률), "
                                 "과거 성과가 미래 수익을 보장하지 않습니다.")
+                    if _monthly is None or _monthly.empty:
+                        st.caption("상세 기록은 백테스트 캐시가 갱신된 뒤(최대 6시간) "
+                                   "표시됩니다. 위 요약 지표는 기존 계산 결과입니다.")
                     if _monthly is not None and not _monthly.empty:
                         st.markdown(f"**월별(보유 기간별) 수익률** — 승률 "
                                     f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
