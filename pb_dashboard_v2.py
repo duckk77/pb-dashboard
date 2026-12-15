@@ -2944,6 +2944,103 @@ DAILY_BUCKET_MACRO = {"미국 10년물 금리": "미국 10년물 국채금리",
                       "VIX": "VIX (공포지수)", "WTI 선물": "WTI 원유 선물",
                       "반도체 SOX": "필라델피아 반도체 지수"}
 
+# 연금계좌용 국내상장 ETF 유니버스: (ETF명, 종목코드, 자산군).
+# 2026-12-16 네이버 etfAnalysis 실조회로 이름·코드를, 야후 차트 API로
+# 가격 히스토리를 전부 검증했다. 해외상장 ETF는 넣지 않고, 레버리지·
+# 인버스 ETF는 연금계좌 목적에 맞지 않아 제외한다(화면에 명시).
+# 주식 추천(DAILY_UNIVERSE_*)과 섞지 않는 별도 섹션 전용이다.
+PENSION_ETF_UNIVERSE = [
+    ("KODEX 200", "069500", "한국 주식"),
+    ("KODEX 코스닥150", "229200", "한국 주식"),
+    ("TIGER 코리아TOP10", "292150", "한국 주식"),
+    ("PLUS 고배당주", "161510", "배당·저변동"),
+    ("TIGER 배당성장", "211560", "배당·저변동"),
+    ("TIGER 은행고배당플러스TOP10", "466940", "배당·저변동"),
+    ("TIGER 미국S&P500", "360750", "미국 주식"),
+    ("TIGER 미국나스닥100", "133690", "미국 주식"),
+    ("TIGER 미국다우존스30", "245340", "미국 주식"),
+    ("TIGER 미국배당다우존스", "458730", "미국 주식"),
+    ("TIGER 미국테크TOP10 INDXX", "381170", "미국 주식"),
+    ("KODEX MSCI선진국", "251350", "글로벌 주식"),
+    ("TIGER 유로스탁스50(합성 H)", "195930", "글로벌 주식"),
+    ("TIGER 일본니케이225", "241180", "글로벌 주식"),
+    ("TIGER 차이나CSI300", "192090", "글로벌 주식"),
+    ("KODEX 인도Nifty50", "453810", "글로벌 주식"),
+    ("KODEX 반도체", "091160", "섹터·테마"),
+    ("PLUS 글로벌HBM반도체", "442580", "섹터·테마"),
+    ("KODEX 2차전지산업", "305720", "섹터·테마"),
+    ("KODEX 은행", "091170", "섹터·테마"),
+    ("KODEX 자동차", "091180", "섹터·테마"),
+    ("TIGER 헬스케어", "143860", "섹터·테마"),
+    ("PLUS K방산", "449450", "섹터·테마"),
+    ("SOL 조선TOP3플러스", "466920", "섹터·테마"),
+    ("TIGER 미국필라델피아반도체나스닥", "381180", "섹터·테마"),
+    ("KODEX 국고채3년", "114260", "채권"),
+    ("KIWOOM 국고채10년", "148070", "채권"),
+    ("KODEX 단기채권", "153130", "채권"),
+    ("KODEX 종합채권(AA-이상)액티브", "273130", "채권"),
+    ("TIGER 미국채10년선물", "305080", "채권"),
+    ("ACE 미국30년국채액티브(H)", "453850", "채권"),
+    ("KODEX iShares미국하이일드액티브", "468380", "채권"),
+    ("KODEX iShares미국인플레이션국채액티브", "468370", "채권"),
+    ("ACE KRX금현물", "411060", "금·원자재"),
+    ("KODEX 골드선물(H)", "132030", "금·원자재"),
+    ("KODEX 은선물(H)", "144600", "금·원자재"),
+    ("KODEX WTI원유선물(H)", "261220", "금·원자재"),
+    ("TIGER 리츠부동산인프라", "329200", "리츠·인프라"),
+    ("KODEX 한국부동산리츠인프라", "476800", "리츠·인프라"),
+    ("TIGER 미국MSCI리츠(합성 H)", "182480", "리츠·인프라"),
+    ("ACE 미국S&P500미국채혼합50액티브", "438080", "주식·채권 혼합"),
+]
+# ETF 백테스트 벤치마크: 유니버스가 주식·채권·금 혼합이라 단일 주식지수와
+# 비교하면 채권 비중이 높은 버킷이 구조적으로 불리해진다. 연금계좌의
+# 주식/채권 혼합 운용을 대표하는 KODEX 200 50% + 종합채권 50%로 잡는다.
+# 두 ETF 모두 유니버스에도 들어 있어 벤치마크와 후보가 겹치는 점은
+# 화면 캡션에 명시한다.
+PENSION_ETF_BENCHMARK_LABEL = "KODEX 200 50% + KODEX 종합채권(AA-이상)액티브 50%"
+PENSION_ETF_BENCHMARK_TICKERS = ["069500.KS", "273130.KS"]
+
+def pension_etf_names() -> list:
+    return [name for name, _, _ in PENSION_ETF_UNIVERSE]
+
+def pension_etf_meta(name: str) -> dict:
+    """ETF명 -> {코드, 자산군, 야후 티커}. 유니버스에 없으면 빈 dict."""
+    for etf_name, code, asset in PENSION_ETF_UNIVERSE:
+        if etf_name == name:
+            return {"코드": code, "자산군": asset, "티커": f"{code}.KS"}
+    return {}
+
+def is_leveraged_inverse_name(name: str) -> bool:
+    """레버리지·인버스 ETF 이름 판정 (유니버스 제외 검증용)."""
+    s = str(name or "")
+    return any(k in s for k in ("레버리지", "인버스", "곱버스", "2X", "3X",
+                                 "숏선물", "울트라"))
+
+def etf_asset_caution(asset: str) -> str:
+    """자산군별 일반 주의 문장. 종목별 전망이 아니라 구조적 특성이다."""
+    return {
+        "채권": "금리 상승 시 채권 가격 하락 가능(만기 길수록 민감)",
+        "금·원자재": "원자재 가격·환율 변동에 직접 노출, 분배금이 없을 수 있음",
+        "섹터·테마": "특정 섹터 집중이라 시장 전체보다 변동성이 클 수 있음",
+        "리츠·인프라": "금리·부동산 경기에 민감할 수 있음",
+        "글로벌 주식": "환율 변동이 수익률에 함께 반영됨(헤지 여부 확인)",
+        "미국 주식": "환율 변동이 수익률에 함께 반영됨(헤지 여부 확인)",
+        "배당·저변동": "배당·분배금은 확정 이자가 아니며 변동 가능",
+        "주식·채권 혼합": "주식·채권 비중과 리밸런싱 규칙을 상품 설명에서 확인",
+    }.get(asset, "")
+
+def etf_concentration_note(picks_df) -> str:
+    """상위 ETF가 한 자산군에 쏠렸으면 알리는 캡션. 쏠림 없으면 빈 문자열."""
+    if picks_df is None or not hasattr(picks_df, "empty") or picks_df.empty \
+            or "자산군" not in picks_df.columns:
+        return ""
+    counts = picks_df["자산군"].value_counts()
+    top_asset, top_n = counts.index[0], int(counts.iloc[0])
+    if top_n >= 3:
+        return (f"⚠️ 상위 {len(picks_df)}개 중 {top_n}개가 '{top_asset}' 자산군에 "
+                "쏠려 있습니다. 그대로 담으면 자산군 분산이 약해질 수 있어요.")
+    return ""
+
 # 오늘의 추천·버킷 점수가 실제로 쓰는 구간: 최근 120거래일(버킷 윈도우)과
 # 최근 120일(추천·수급). 240일이면 휴장일을 감안해도 120거래일이 들어가고,
 # 매크로 민감도도 이 윈도우와 겹치는 구간만 쓰므로 결과가 같다.
@@ -3009,7 +3106,8 @@ def _close_frame_from(fetched, names, days=None, now=None):
 def format_section_timings(timings: dict) -> str:
     """데일리 구간별 소요시간 dict -> 캡션 한 줄. 없는 구간은 생략."""
     labels = [("prefetch", "가격·info 조회"), ("index_regime", "지수·레짐"),
-              ("picks", "추천 계산"), ("buckets", "버킷·백테스트")]
+              ("picks", "추천 계산"), ("buckets", "버킷·백테스트"),
+              ("etf", "연금 ETF 버킷·백테스트")]
     parts = [f"{lab} {timings[key]:.0f}초" for key, lab in labels
              if isinstance((timings or {}).get(key), (int, float))]
     return " · ".join(parts)
@@ -3030,7 +3128,8 @@ def _fetch_daily_info(name):
 # 포함돼 있어, 올리는 즉시 기존 6시간 캐시(데일리 브리핑 1시간 캐시 포함)가
 # 무효화되고 새 로직으로 다시 계산한다.
 # v2-detail: 리밸런싱·월별 상세 기록 포함 (2026-12-15 상세보기)
-BACKTEST_CACHE_VERSION = "v2-detail"
+# v3-pension-etf: 연금계좌용 국내상장 ETF 버킷·백테스트 추가 (2026-12-16)
+BACKTEST_CACHE_VERSION = "v3-pension-etf"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3040,23 +3139,22 @@ def backtest_cache_key(bucket_name, day) -> str:
     올려 옛 결과가 최대 6시간 남아 있지 않게 한다."""
     return f"{bucket_name}|{day}|{BACKTEST_CACHE_VERSION}"
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
-def _cached_bucket_backtest(bucket_name, day_key):
-    """버킷 백테스트 1개, 최대 6시간 캐시 (키에 날짜 포함).
+def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
+    """버킷 백테스트 공통 실행부 (주식·연금 ETF 공용).
 
-    3년치 데이터는 이 함수가 fetch_data(30분 캐시)로 직접 받는다.
-    캐시가 살아 있는 동안은 이 함수 자체가 실행되지 않아, 데일리
-    프리페치는 오늘 점수에 필요한 240일치만 받으면 된다. 콜드 상태
-    (최대 6시간에 한 번)에서는 3년치 조회 시간이 버킷 구간에 붙는다.
+    universe는 화면 표시명 목록, fetch_map은 표시명 -> fetch_data 이름
+    (주식=종목명 그대로, ETF=069500.KS 같은 티커), benchmark_tickers는
+    동일 비중으로 평균낼 벤치마크 fetch 이름 목록이다.
+    3년치+워밍업 450일을 fetch_data(30분 캐시)로 직접 받는다.
     계산 실패(None)는 예외로 올려 캐시에 남기지 않는다 — 일시적 조회
     실패가 6시간 동안 빈 백테스트로 굳는 것을 막기 위해서다."""
-    universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
     # 백테스트 구간은 3년이지만, 첫 리밸런싱 시점 점수(252일 윈도우)와
     # 시황 버킷의 과거 레짐(252일 z-score)을 제대로 계산하려면 구간
     # 시작 전 데이터가 필요하다. 예전엔 3년치만 받아 초기 몇 달은
     # 데이터 부족으로 전 종목 0점(유니버스 순서대로 선정)이었다.
     start = pd.Timestamp.now() - pd.Timedelta(days=3 * 365 + 450)
-    names = universe + list(DAILY_BUCKET_MACRO.values()) + ["^GSPC", "^KS11"]
+    names = ([fetch_map[n] for n in universe]
+             + list(DAILY_BUCKET_MACRO.values()) + list(benchmark_tickers))
     if bucket_name == "시황":
         # 과거 레짐 점수용 팩터 (탭2 REGIME_FACTORS와 같은 구성)
         names += [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"]
@@ -3071,15 +3169,16 @@ def _cached_bucket_backtest(bucket_name, day_key):
                 res = None
             if res is not None and not res.empty and "Close" in res.columns:
                 fetched[futs[fut]] = res
-    ohlcv = {n: fetched[n] for n in universe if n in fetched}
+    ohlcv = {n: fetched[fetch_map[n]] for n in universe
+             if fetch_map[n] in fetched}
     macro = {lab: pd.Series(fetched[mk]["Close"]).dropna()
              for lab, mk in DAILY_BUCKET_MACRO.items() if mk in fetched}
     bench = None
-    b_frame = _close_frame_from(fetched, ["^GSPC", "^KS11"])
-    if "^GSPC" in b_frame.columns and "^KS11" in b_frame.columns:
-        bu = (b_frame["^GSPC"] / b_frame["^GSPC"].dropna().iloc[0]).rename("us")
-        bk = (b_frame["^KS11"] / b_frame["^KS11"].dropna().iloc[0]).rename("kr")
-        bench = pd.concat([bu, bk], axis=1).mean(axis=1)
+    b_frame = _close_frame_from(fetched, list(benchmark_tickers))
+    if all(t in b_frame.columns for t in benchmark_tickers):
+        parts = [(b_frame[t] / b_frame[t].dropna().iloc[0]).rename(t)
+                 for t in benchmark_tickers]
+        bench = pd.concat(parts, axis=1).mean(axis=1)
     regime_hist = None
     if bucket_name == "시황":
         factor_series = {}
@@ -3102,6 +3201,27 @@ def _cached_bucket_backtest(bucket_name, day_key):
     if bt is None:
         raise ValueError(f"{bucket_name} 버킷 백테스트 데이터 부족")
     bt["computed_at"] = now_kst_str()
+    return bt
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _cached_bucket_backtest(bucket_name, day_key):
+    """주식 버킷 백테스트 1개, 최대 6시간 캐시 (키에 날짜 포함).
+    벤치마크는 S&P500 50% + KOSPI 50%. 캐시가 살아 있는 동안은 이
+    함수가 실행되지 않아 데일리 프리페치는 240일치만 받으면 된다."""
+    universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    bt = _run_bucket_backtest(bucket_name, universe,
+                              {n: n for n in universe}, ["^GSPC", "^KS11"])
+    bt["cache_day"] = day_key
+    return bt
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _cached_etf_bucket_backtest(bucket_name, day_key):
+    """연금 ETF 버킷 백테스트 1개, 최대 6시간 캐시 (주식과 분리).
+    벤치마크는 KODEX 200 50% + 종합채권 50% (PENSION_ETF_BENCHMARK_LABEL)."""
+    universe = pension_etf_names()
+    fetch_map = {n: pension_etf_meta(n)["티커"] for n in universe}
+    bt = _run_bucket_backtest(bucket_name, universe, fetch_map,
+                              PENSION_ETF_BENCHMARK_TICKERS)
     bt["cache_day"] = day_key
     return bt
 
@@ -3390,6 +3510,105 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     except Exception:
         out["failed"].append("추천 버킷 계산 실패")
     _timings["buckets"] = round(time.time() - _t_stage, 1)
+    _t_stage = time.time()
+    # 6) 연금계좌용 국내상장 ETF 버킷 — 주식 추천과 완전히 분리한다.
+    #    방법론은 주식 버킷과 동일(기술적/시황/매크로), 유니버스만
+    #    국내상장 ETF 41개(레버리지·인버스 제외)다. 오늘 점수용 240일
+    #    가격은 이 구간에서 병렬 조회해 구간별 소요시간에 ETF가 따로
+    #    보이게 하고, 3년 백테스트는 6시간 캐시 함수가 자체 조회한다.
+    out["etf_buckets"] = {}
+    out["etf_failed"] = []
+    out["etf_asof"] = "기준일 미상"
+    try:
+        _etf_names = pension_etf_names()
+        _etf_start = pd.Timestamp.now() - pd.Timedelta(days=DAILY_PREFETCH_DAYS)
+        _etf_ohlcv = {}
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            _futs = {ex.submit(fetch_data, pension_etf_meta(n)["티커"],
+                               _etf_start): n for n in _etf_names}
+            for _fut in as_completed(_futs):
+                try:
+                    _res = _fut.result()
+                except Exception:
+                    _res = None
+                if _res is not None and not _res.empty \
+                        and "Close" in _res.columns:
+                    _etf_ohlcv[_futs[_fut]] = _res
+        out["etf_failed"] = [n for n in _etf_names if n not in _etf_ohlcv]
+        if _etf_ohlcv:
+            out["etf_asof"] = frame_asof_label(_close_frame_from(
+                {pension_etf_meta(n)["티커"]: d
+                 for n, d in _etf_ohlcv.items()},
+                [pension_etf_meta(n)["티커"] for n in _etf_ohlcv]))
+        _macro_today = locals().get("macro_today") or {}
+        if not _macro_today:
+            for lab, mk in DAILY_BUCKET_MACRO.items():
+                d = fetched.get(mk)
+                if d is not None and not d.empty and "Close" in d.columns:
+                    _macro_today[lab] = pd.Series(d["Close"]).dropna()
+        for bucket_name, rule in [
+                ("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
+                ("시황", "현재 레짐(Risk-On/Off)에 맞는 수급 ETF. CMF·MFI·거래량 급증·OBV + 레짐 적합."),
+                ("매크로", "ETF의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 ETF.")]:
+            rows = []
+            for name in _etf_names:
+                df_etf = _etf_ohlcv.get(name)
+                if df_etf is None:
+                    continue
+                win = df_etf.tail(120)
+                if len(win) < 65:
+                    continue
+                if bucket_name == "기술적":
+                    sc, rs, cs = bucket_technical_score(win["Close"])
+                elif bucket_name == "시황":
+                    try:
+                        _summ, _ = flow_indicators(win)
+                    except Exception:
+                        _summ = {}
+                    m = daily_pick_metrics(win["Close"], _summ, None)
+                    if m is None:
+                        continue
+                    sc, rs, cs = bucket_flow_score(m, out["regime_score"])
+                else:
+                    sc, rs, cs, _ = bucket_macro_score(
+                        win["Close"], _macro_today, {"미국 10년물 금리": "diff"})
+                _meta = pension_etf_meta(name)
+                _cautions = list(cs)
+                _asset_note = etf_asset_caution(_meta["자산군"])
+                if _asset_note:
+                    _cautions.append(_asset_note)
+                rows.append({"ETF": name, "코드": _meta["코드"],
+                             "자산군": _meta["자산군"],
+                             "버킷 점수": round(float(sc), 1),
+                             "근거": " · ".join(rs) if rs else "—",
+                             "주의": " · ".join(_cautions) if _cautions else "—"})
+            edf = pd.DataFrame(rows)
+            top = (edf.sort_values("버킷 점수", ascending=False)
+                   .head(5).reset_index(drop=True)
+                   if not edf.empty else pd.DataFrame())
+            out["etf_buckets"][bucket_name] = {
+                "rule": rule, "picks": top, "backtest": None,
+                "concentration": etf_concentration_note(top)}
+        _etf_bt_names = [b for b, v in out["etf_buckets"].items()
+                         if not v["picks"].empty]
+        if _etf_bt_names:
+            _bt_day = str(kst_today())
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                _futs = {ex.submit(_cached_etf_bucket_backtest, b,
+                                   backtest_cache_key(f"ETF-{b}", _bt_day)): b
+                         for b in _etf_bt_names}
+                for _fut in as_completed(_futs):
+                    _b = _futs[_fut]
+                    try:
+                        _bt = _fut.result()
+                    except Exception:
+                        _bt = None
+                    if _bt is None:
+                        out["failed"].append(f"연금 ETF {_b} 버킷 백테스트 데이터 부족")
+                    out["etf_buckets"][_b]["backtest"] = _bt
+    except Exception:
+        out["failed"].append("연금 ETF 버킷 계산 실패")
+    _timings["etf"] = round(time.time() - _t_stage, 1)
     out["timings"] = _timings
     out["elapsed_sec"] = round(time.time() - _t0, 1)
     return out
@@ -3408,6 +3627,7 @@ CHATBOT_SUGGESTIONS = [
     "추천종목 왜 뽑혔어?",
     "백테스트 승률 근거 보여줘",
     "삼성전자 수급 어때?",
+    "연금 ETF 추천 보여줘",
 ]
 
 def _chat_is_nan(v) -> bool:
@@ -3477,6 +3697,11 @@ def chatbot_intent(question, stock_names=None) -> dict:
         intent = "unknown"
     elif any(k in q for k in ("도움", "뭘 물어", "무엇을 물어", "사용법", "기능")):
         intent = "help"
+    elif "etf" in ql or "연금" in q:
+        # 연금 ETF는 주식 추천과 분리된 섹션이라 의도도 따로 둔다.
+        intent = ("etf_backtest" if any(k in ql for k in (
+            "백테스트", "승률", "backtest", "과거 성과", "리밸런싱"))
+            else "etf_picks")
     elif any(k in ql for k in ("백테스트", "승률", "backtest", "과거 성과",
                                "리밸런싱")):
         intent = "backtest"
@@ -3549,6 +3774,71 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
               f"지수 {brief.get('index_asof', '기준일 미상')} · "
               "출처: Yahoo Finance · FinanceDataReader(FRED) · 네이버 금융(실수급) · "
               "투자 자문이 아닙니다.")
+    if intent in ("etf_picks", "etf_backtest"):
+        etf_buckets = brief.get("etf_buckets") or {}
+        if not etf_buckets:
+            return ("연금 ETF 버킷 데이터를 계산하지 못했어요. "
+                    "데일리 탭에서 다시 조회해 주세요.") + footer
+        names = [bucket] if bucket in etf_buckets else list(etf_buckets)
+        if intent == "etf_picks":
+            lines = ["연금계좌용 국내상장 ETF 추천이에요. 주식 추천과 섞지 않은 "
+                     "별도 섹션이고, 레버리지·인버스 ETF는 제외했어요. "
+                     f"ETF 가격 {brief.get('etf_asof', '기준일 미상')} 기준입니다."]
+            for name in names:
+                b = etf_buckets.get(name) or {}
+                lines.append(f"\n**{name} 버킷** — {b.get('rule', '')}")
+                picks_e = b.get("picks")
+                if picks_e is None or picks_e.empty:
+                    lines.append("- 이 버킷의 ETF 추천을 계산하지 못했어요.")
+                    continue
+                for _, r in picks_e.iterrows():
+                    lines.append(
+                        f"- **{r['ETF']}** ({r.get('코드', '—')}, "
+                        f"{r.get('자산군', '—')}, "
+                        f"{_chat_num(r.get('버킷 점수'), 1)}점): "
+                        f"{r.get('근거', '—')}")
+                    if r.get("주의") and r["주의"] != "—":
+                        lines.append(f"  ⚠️ 주의: {r['주의']}")
+                if b.get("concentration"):
+                    lines.append(b["concentration"])
+            lines.append("\n계좌 종류(연금저축/IRP)에 따라 위험자산 한도·매수 "
+                         "가능 범위가 다를 수 있어 실제 계좌에서 확인이 "
+                         "필요합니다.")
+            return "\n".join(lines) + footer
+        lines = ["연금 ETF 버킷 백테스트 요약이에요. 같은 규칙으로 월말 "
+                 "리밸런싱, 동일 비중 상위 5개, 벤치마크는 "
+                 f"{PENSION_ETF_BENCHMARK_LABEL}입니다. 유니버스가 주식·채권·금 "
+                 "혼합이라 단일 주식지수 대신 주식/채권 혼합으로 비교해요."]
+        for name in names:
+            bt = (etf_buckets.get(name) or {}).get("backtest")
+            if bt is None:
+                lines.append(f"\n**{name} 버킷**: 데이터 부족으로 계산하지 못했어요.")
+                continue
+            stt = bt.get("stats") or {}
+            lines.append(
+                f"\n**{name} 버킷** ({bt.get('start', '—')} ~ {bt.get('end', '—')}, "
+                f"{bt.get('months', 0)}개월)")
+            lines.append(
+                f"- 누적 수익률 {_chat_frac_pct(stt.get('total_return'))} · "
+                f"CAGR {_chat_frac_pct(stt.get('cagr'))} · "
+                f"샤프 {_chat_num(stt.get('sharpe'))} · "
+                f"MDD {_chat_frac_pct(stt.get('mdd'))}")
+            lines.append(
+                f"- 승률 근거: 승리 {stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
+                f"= {_chat_num(stt.get('월간 승률(%)'), 0)}% "
+                "(버킷 수익률이 양수인 보유 기간 비율)")
+            if not _chat_is_nan(stt.get("벤치마크 누적 수익률")):
+                lines.append(
+                    f"- 벤치마크 누적 {_chat_frac_pct(stt.get('벤치마크 누적 수익률'))} · "
+                    f"초과 {_chat_num(stt.get('초과 누적(%p)'), 1, sign=True)}%p")
+            if bt.get("holdings_last"):
+                lines.append(f"- 마지막 리밸런싱 보유: {', '.join(bt['holdings_last'])}")
+        lines.append("\n한계: 거래비용·세금·슬리피지 미반영, 현재 유니버스 기준이라 "
+                     "생존 편향이 있고, 분배금 재투자는 가격 수익률에 반영되지 "
+                     "않을 수 있습니다. 과거 성과가 미래 수익을 보장하지 않습니다. "
+                     "리밸런싱 기록 전체는 데일리 탭 ETF 버킷 상세보기에서 CSV로 "
+                     "받을 수 있어요.")
+        return "\n".join(lines) + footer
     if intent == "regime":
         score = brief.get("regime_score")
         if score is None:
@@ -3705,6 +3995,19 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
                     found = True
                     lines.append(f"\n{bname} 버킷 추천에도 들어 있어요.")
                     lines.append(_chat_pick_line(hit.iloc[0], "버킷 점수"))
+        for bname, b in (brief.get("etf_buckets") or {}).items():
+            picks_e = (b or {}).get("picks")
+            if picks_e is not None and not picks_e.empty and \
+                    "ETF" in picks_e.columns:
+                hit = picks_e[picks_e["ETF"] == stock]
+                if not hit.empty:
+                    found = True
+                    r = hit.iloc[0]
+                    lines.append(
+                        f"\n연금 ETF {bname} 버킷 추천에 들어 있어요 "
+                        f"({r.get('코드', '—')}, {r.get('자산군', '—')}, "
+                        f"{_chat_num(r.get('버킷 점수'), 1)}점): "
+                        f"{r.get('근거', '—')}")
         check = _chat_df(brief, "kr_flow_check")
         if flow_row is not None:
             found = True
@@ -3802,6 +4105,36 @@ def chatbot_context_text(question, brief) -> str:
                     f"{_chat_frac_pct(stt.get('mdd'))}, 승률 "
                     f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
                     "(거래비용·세금 미반영, 생존 편향 있음)")
+        etf_buckets = brief.get("etf_buckets") or {}
+        if etf_buckets:
+            lines.append("\n## 연금계좌용 국내상장 ETF 버킷 (주식 추천과 분리, "
+                         "레버리지·인버스 제외)")
+            lines.append(f"ETF 가격 {brief.get('etf_asof', '기준일 미상')} 기준 · "
+                         f"백테스트 벤치마크 {PENSION_ETF_BENCHMARK_LABEL}")
+            for name, b in etf_buckets.items():
+                picks_e = (b or {}).get("picks")
+                pick_txt = ("; ".join(
+                    f"{r['ETF']}({r.get('코드', '—')}, {r.get('자산군', '—')}, "
+                    f"{_chat_num(r.get('버킷 점수'), 1)}점)"
+                    for _, r in picks_e.iterrows())
+                    if picks_e is not None and not picks_e.empty
+                    and "ETF" in picks_e.columns else "—")
+                bt = (b or {}).get("backtest")
+                if bt is None:
+                    lines.append(f"- {name} 버킷 ETF 추천: {pick_txt} · 백테스트 계산 실패")
+                    continue
+                stt = bt.get("stats") or {}
+                lines.append(
+                    f"- {name} 버킷 ETF 추천: {pick_txt} · 백테스트 "
+                    f"{bt.get('start', '—')}~{bt.get('end', '—')} 누적 "
+                    f"{_chat_frac_pct(stt.get('total_return'))}, CAGR "
+                    f"{_chat_frac_pct(stt.get('cagr'))}, 샤프 "
+                    f"{_chat_num(stt.get('sharpe'))}, MDD "
+                    f"{_chat_frac_pct(stt.get('mdd'))}, 승률 "
+                    f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
+                    "(거래비용·세금 미반영, 생존 편향 있음)")
+                if (b or {}).get("concentration"):
+                    lines.append(f"  {b['concentration']}")
         if brief.get("failed"):
             lines.append(f"\n조회 실패로 제외된 항목: {', '.join(brief['failed'])}")
     lines.append(f"\n## 내 질문\n{str(question or '').strip() or '(질문을 적어주세요)'}")
@@ -3936,6 +4269,106 @@ def fetch_dividend_history(ticker_yf, start_date_str):
     if getattr(divs.index, "tz", None) is not None:
         divs.index = divs.index.tz_localize(None)
     return df_price, divs
+
+def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
+                           limits_text):
+    """버킷 백테스트 요약+차트+상세보기 렌더링 (연금 ETF 섹션용).
+
+    주식 버킷 섹션은 기존 인라인 렌더링을 그대로 두고, ETF 섹션이
+    같은 상세보기(월별 표·리밸런싱 기록·승률 근거·CSV)를 갖도록
+    공통 형태로 뽑았다. 벤치마크 라벨과 한계 문구는 호출 측이 정한다."""
+    if bt is None:
+        st.caption("백테스트: 데이터가 부족해 이번에는 계산하지 못했습니다 "
+                   "(3년치 가격 데이터가 1년 미만이거나 조회 실패).")
+        return
+    st.markdown("**백테스트 — 같은 규칙, 월말 리밸런싱, 동일 비중 상위 5개 "
+                f"(벤치마크: {benchmark_label}) · 기간 {bt['start']} ~ {bt['end']} "
+                f"· {bt['months']}개월 · 거래비용·세금·슬리피지 미반영 · "
+                "현재 유니버스 기준(생존 편향 있음)**")
+    stt = bt["stats"]
+    metric_row([
+        ("누적 수익률", pct(stt.get("total_return"))),
+        ("연환산 수익률(CAGR)", pct(stt.get("cagr"))),
+        ("변동성(연)", pct(stt.get("vol"))),
+        ("샤프 지수", f"{stt.get('sharpe', np.nan):.2f}"
+         if not np.isnan(stt.get("sharpe", np.nan)) else "—"),
+        ("최대 낙폭(MDD)", pct(stt.get("mdd"))),
+        (f"월간 승률({stt.get('월 수', 0)}개월)",
+         f"{stt.get('월간 승률(%)', np.nan):.0f}%"
+         if not np.isnan(stt.get("월간 승률(%)", np.nan)) else "—"),
+    ], per_row=3)
+    eq = bt["equity"]
+    fig_bt = go.Figure()
+    fig_bt.add_trace(go.Scatter(x=eq.index, y=eq.values, name=f"{bname} 버킷",
+                                line=dict(color=NAVY, width=2)))
+    if bt.get("benchmark_equity") is not None:
+        be = bt["benchmark_equity"]
+        fig_bt.add_trace(go.Scatter(
+            x=be.index, y=be.values, name=f"벤치마크({benchmark_label})",
+            line=dict(color=GOLD, width=2, dash="dash")))
+    fig_bt.update_layout(yaxis_title="누적 가치 (시작=100)")
+    _bt_log_ok = log_scale_eligible(eq.values) and (
+        bt.get("benchmark_equity") is None
+        or log_scale_eligible(bt["benchmark_equity"].values))
+    if log_toggle(f"{key_prefix}_log", disabled=not _bt_log_ok) and _bt_log_ok:
+        apply_log_scale(fig_bt)
+    st.plotly_chart(style_fig(
+        fig_bt, height=380,
+        title=f"{bname} 버킷 백테스트 — 누적 수익률 vs 벤치마크"),
+        width="stretch")
+    st.caption(f"마지막 리밸런싱 보유: {', '.join(bt.get('holdings_last', [])) or '—'}")
+    st.caption("백테스트 결과는 최대 6시간 캐시됩니다"
+               + (f" (계산 {bt['computed_at']} KST)" if bt.get("computed_at") else "")
+               + ". 오늘의 추천은 1시간 캐시로 따로 갱신됩니다.")
+    _detail = bt.get("detail")
+    _monthly = bt.get("monthly_detail")
+    with st.expander(f"🔍 {bname} 버킷 백테스트 상세보기 — "
+                     "리밸런싱 기록·월별 수익률·계산 근거"):
+        st.markdown("**규칙·점수 산식**")
+        st.markdown(BUCKET_RULE_DETAIL.get(bname, ""))
+        _uni = bt.get("universe") or []
+        _method = ("**방법** — 매월 말, 그날까지의 데이터만으로 "
+                   + (f"유니버스 {len(_uni)}개의 " if _uni else "유니버스의 ")
+                   + f"점수를 계산해 상위 {bt.get('n_holdings', 5)}개를 "
+                     "동일 비중으로 다음 달 말까지 보유합니다. ")
+        if bt.get("first_rebalance"):
+            _method += f"첫 리밸런싱 {bt['first_rebalance']}, "
+        _method += (f"보유 기간 {bt['months']}개, 데이터 기준일 "
+                    f"{bt['end']} 종가까지. 결측일이 있으면 그날은 보유 "
+                    "종목끼리 비중을 다시 나눕니다. 상장 기간이 짧은 ETF는 "
+                    "데이터가 쌓이기 전 구간에서 점수가 0이라 선정되지 "
+                    "않을 수 있습니다.")
+        st.markdown(_method)
+        if bname == "시황" and not bt.get("regime_applied", True):
+            st.caption("⚠️ 과거 레짐 점수를 계산하지 못해 이번 백테스트는 "
+                       "레짐 적합을 중립으로 두고 계산했습니다.")
+        if _uni:
+            st.markdown("**유니버스** — " + ", ".join(_uni))
+        st.markdown(f"**한계** — {limits_text}")
+        if _monthly is None or _monthly.empty:
+            st.caption("상세 기록이 없는 이전 계산 결과라 월별 표·"
+                       "리밸런싱 기록은 표시할 수 없습니다. "
+                       "위 요약 지표는 기존 계산 결과입니다.")
+        if _monthly is not None and not _monthly.empty:
+            st.markdown(f"**월별(보유 기간별) 수익률** — 승률 "
+                        f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
+                        f"= {stt.get('월간 승률(%)', np.nan):.0f}% "
+                        "(버킷 수익률이 양수인 기간 비율)")
+            st.dataframe(_monthly, width="stretch", hide_index=True)
+            download_csv(_monthly, f"📥 {bname} 버킷 월별 수익률 CSV",
+                         f"{key_prefix}_monthly.csv")
+        if _detail is not None and not _detail.empty:
+            st.markdown("**리밸런싱 기록** — 종목별 기여도를 더하면 그 기간 "
+                        "포트폴리오 수익률과 일치합니다.")
+            _reb_dates = list(dict.fromkeys(_detail["리밸런싱일"]))
+            _sel = st.selectbox("리밸런싱 날짜 선택 (전체는 아래 표·CSV)",
+                                ["전체"] + _reb_dates[::-1],
+                                key=f"{key_prefix}_detail_date")
+            _show = _detail if _sel == "전체" else \
+                _detail[_detail["리밸런싱일"] == _sel]
+            st.dataframe(_show, width="stretch", hide_index=True)
+            download_csv(_detail, f"📥 {bname} 버킷 리밸런싱 기록 CSV",
+                         f"{key_prefix}_detail.csv")
 
 # ============================================================
 # 3. 탭 구성
@@ -5601,6 +6034,65 @@ with tab9:
                         st.dataframe(_show, width="stretch", hide_index=True)
                         download_csv(_detail, f"📥 {bname} 버킷 리밸런싱 기록 CSV",
                                      f"backtest_{_bi}_detail.csv")
+        # 3-2) 연금계좌용 국내상장 ETF — 주식 추천과 섞지 않는 별도 섹션
+        st.markdown("#### 🏦 연금계좌용 국내상장 ETF 추천 — 전략별 버킷")
+        st.markdown("위 주식 추천과는 완전히 분리된 섹션입니다. 국내상장 ETF만으로 "
+                    "같은 3개 방법론(기술적/시황/매크로)으로 버킷마다 상위 5개를 "
+                    "뽑습니다. 해외상장 ETF와 레버리지·인버스 ETF는 연금계좌 "
+                    "목적에 맞지 않아 유니버스에서 제외했습니다.")
+        _etf_asset_counts = {}
+        for _n, _c, _a in PENSION_ETF_UNIVERSE:
+            _etf_asset_counts[_a] = _etf_asset_counts.get(_a, 0) + 1
+        st.caption(f"유니버스 국내상장 ETF {len(PENSION_ETF_UNIVERSE)}개 "
+                   f"({', '.join(f'{a} {n}개' for a, n in _etf_asset_counts.items())}) · "
+                   f"ETF 가격 {brief.get('etf_asof', '기준일 미상')} · "
+                   "출처: Yahoo Finance 가격·거래량 (수급은 프록시) · "
+                   "계좌 종류(연금저축/IRP)에 따라 위험자산 한도·매수 가능 "
+                   "범위가 다를 수 있어 실제 계좌에서 확인이 필요합니다. "
+                   "추천은 투자 자문이 아닙니다.")
+        etf_buckets = brief.get("etf_buckets", {})
+        if not etf_buckets:
+            st.info("연금 ETF 버킷 데이터를 계산하지 못했습니다. 잠시 후 다시 실행해 주세요.")
+        for _ei, (bname, brule) in enumerate([
+                ("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
+                ("시황", "현재 레짐(Risk-On/Off)에 맞는 수급 ETF. CMF·MFI·거래량 급증·OBV + 레짐 적합."),
+                ("매크로", "ETF의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 ETF.")]):
+            b = etf_buckets.get(bname, {})
+            st.markdown(f"##### {bname} ETF 추천 — {b.get('rule', brule)}")
+            picks_e = b.get("picks")
+            if picks_e is None or picks_e.empty:
+                st.info("이 버킷의 ETF 추천을 계산하지 못했습니다.")
+            else:
+                st.dataframe(picks_e[["ETF", "코드", "자산군", "버킷 점수"]],
+                             width="stretch", hide_index=True)
+                for _, r in picks_e.iterrows():
+                    st.markdown(f"- **{r['ETF']}** ({r['코드']}, {r['자산군']}, "
+                                f"{r['버킷 점수']}점): {r['근거']}"
+                                + (f"  \n  ⚠️ 주의: {r['주의']}"
+                                   if r["주의"] != "—" else ""))
+                if b.get("concentration"):
+                    st.caption(b["concentration"])
+            render_bucket_backtest(
+                bname, b.get("backtest"), PENSION_ETF_BENCHMARK_LABEL,
+                f"t9_etf_bt_{_ei}",
+                "거래비용·세금·슬리피지 미반영, 현재 유니버스 기준이라 "
+                "생존 편향 있음, 분배금 재투자 미반영(가격 수익률이라 "
+                "분배금이 많은 ETF는 실제보다 낮게 나올 수 있음), "
+                "벤치마크 구성 ETF(KODEX 200·종합채권)가 유니버스에도 "
+                "포함됨, 과거 성과가 미래 수익을 보장하지 않습니다.")
+        if brief.get("etf_failed"):
+            st.caption("ETF 가격 조회 실패로 제외된 ETF: "
+                       + ", ".join(brief["etf_failed"]))
+        _etf_dl = [v.get("picks") for v in etf_buckets.values()
+                   if v.get("picks") is not None and not v["picks"].empty]
+        if _etf_dl:
+            _etf_all = pd.concat(
+                [d.assign(버킷=bname) for bname, d in
+                 zip([b for b, v in etf_buckets.items()
+                      if v.get("picks") is not None and not v["picks"].empty],
+                     _etf_dl)], ignore_index=True)
+            download_csv(_etf_all, "📥 연금 ETF 버킷 추천 CSV",
+                         "pension_etf_picks.csv")
         # 4) 오늘의 급등·급락 (같은 유니버스)
         st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 30종목 기준)")
         mc1, mc2 = st.columns(2)
@@ -5664,6 +6156,7 @@ with tab10:
         with st.spinner("데일리 자료 조회·답변 생성 중... (캐시가 있으면 바로 답합니다)"):
             _brief = fetch_daily_briefing(BACKTEST_CACHE_VERSION)
             _stock_names = (DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+                            + pension_etf_names()
                             + list(KR_CODE_MAP.keys()))
             _parsed = chatbot_intent(_question, _stock_names)
             _flow_row = None
