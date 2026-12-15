@@ -4785,7 +4785,7 @@ with tab5:
                         + dividend_spread_text(_div_sum, _bench_label, _bench_pct)
                         + "</div>", unsafe_allow_html=True)
                     st.caption(
-                        f"TTM은 주가 {asof_label(df_price.index[-1])} 기준 최근 "
+                        f"TTM은 주가 {asof_label(df_price.index[-1])} 최근 "
                         f"365일 실제 지급액입니다(미래 배당 보장 아님). "
                         f"{_bench_label} {asof_label(_bench_asof, kind='결정값')} · "
                         "출처: Yahoo Finance 배당 이력 · FRED 금리 · "
