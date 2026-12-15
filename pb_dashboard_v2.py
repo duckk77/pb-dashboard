@@ -2435,6 +2435,54 @@ def investor_flow_table(rows):
             .reset_index(drop=True))
 
 
+def investor_flow_daily(payload):
+    """trend 응답 -> 일자별 투자자 추정금액 표 (날짜 오름차순).
+
+    금액(억원)은 순매수 주식수 x 그날 종가로 추정한 값이다. 주식수나
+    종가가 없으면 그날 금액은 NaN으로 두고 0으로 지어내지 않는다.
+    외국인+기관 누적은 조회 구간(최근 10거래일) 안에서의 누적이다."""
+    df = parse_naver_investor_trend(payload)
+    if df.empty:
+        return pd.DataFrame()
+    out = pd.DataFrame({"날짜": df["날짜"]})
+    for label, col in (("외국인", "외국인순매수(주)"),
+                       ("기관", "기관순매수(주)"),
+                       ("개인", "개인순매수(주)")):
+        out[f"{label} 추정금액(억원)"] = df[col] * df["종가(원)"] / 1e8
+    out["외국인+기관 추정금액(억원)"] = (
+        out["외국인 추정금액(억원)"] + out["기관 추정금액(억원)"])
+    out["외국인+기관 누적(억원)"] = (
+        out["외국인+기관 추정금액(억원)"].cumsum())
+    out["외국인보유율(%)"] = df["외국인보유율(%)"]
+    out["종가(원)"] = df["종가(원)"]
+    return out
+
+
+def flow_proxy_real_alignment(proxy_score, summary):
+    """가격·거래량 프록시 점수와 외국인·기관 실수급(최근 5일 추정금액
+    합)의 방향이 같은지 한 문장으로 대조한다. 어느 한쪽이라도 없거나
+    중립(0)이면 일치/엇갈림으로 단정하지 않는다."""
+    def _num(v):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return np.nan
+        return v
+    score = _num(proxy_score)
+    s = summary or {}
+    real = _num(s.get("외국인 5일 추정금액(억원)")) + \
+        _num(s.get("기관 5일 추정금액(억원)"))
+    if np.isnan(score) or np.isnan(real):
+        return "프록시와 실수급 중 한쪽이 없어 방향을 비교할 수 없습니다."
+    head = (f"프록시 점수 {score:+.0f}(-5~+5), 외국인+기관 최근 5일 "
+            f"추정금액 {real:+,.0f}억원")
+    if score == 0 or real == 0:
+        return head + " — 한쪽이 중립이라 방향 일치로 단정하지 않습니다."
+    if (score > 0) == (real > 0):
+        return head + " — 프록시와 실수급 방향이 일치합니다."
+    return head + " — ⚠️ 프록시와 실수급 방향이 엇갈립니다. 프록시만으로 판단하지 마세요."
+
+
 def daily_kr_flow_check(picks_kr, flow_table):
     """데일리 한국 추천 종목 × 네이버 투자자 실수급 교차확인 표.
 
@@ -2487,6 +2535,19 @@ def fetch_naver_investor_flow(name):
     payload = _naver_get_json(
         f"https://m.stock.naver.com/api/stock/{code}/trend")
     return investor_flow_summary(name, payload)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_naver_investor_detail(name):
+    """한국 종목 1개의 (요약 행, 일자별 표). 한 번의 trend 조회로 둘 다
+    만든다(탭1 실수급 패널용, 1시간 캐시). 한국 종목이 아니거나 조회
+    실패면 (None, 빈 표)."""
+    code = kr_stock_code(name)
+    if not code:
+        return None, pd.DataFrame()
+    payload = _naver_get_json(
+        f"https://m.stock.naver.com/api/stock/{code}/trend")
+    return investor_flow_summary(name, payload), investor_flow_daily(payload)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -3773,6 +3834,96 @@ with tab1:
                 ff.add_hline(y=0, line_color="#B9BEC7", row=2, col=1)
                 st.plotly_chart(style_fig(ff, height=460, title=f"{target_t1} 수급 프록시 (최근 250일)"), width="stretch")
                 st.caption("OBV 정규화·CMF는 음수가 될 수 있고 MFI는 0~100 범위라 이 차트에는 로그 축을 적용하지 않습니다.")
+            # --- 한국 종목 외국인·기관 실수급 (네이버, 프록시와 대조) ---
+            # 탭2 프리셋·데일리에서만 보이던 실데이터를 종목 단위 기술적
+            # 분석에서도 바로 확인할 수 있게 한다. 버튼 뒤에서만 조회해
+            # 첫 로딩 속도는 그대로 둔다.
+            st.markdown("#### 외국인·기관 실수급 (한국 종목)")
+            st.markdown('<p class="section-note">위 프록시와 달리 네이버 금융이 집계한 '
+                        '외국인·기관·개인 순매수 실데이터입니다(최근 10거래일). '
+                        '금액은 순매수 주식수 × 그날 종가로 추정한 값이라 실제 '
+                        '체결금액과 다를 수 있습니다.</p>',
+                        unsafe_allow_html=True)
+            if not kr_stock_code(target_t1):
+                st.caption("한국 종목(한글 종목명·6자리 코드·.KS/.KQ)을 입력하면 "
+                           "외국인·기관 실수급을 조회할 수 있습니다. "
+                           "미국 종목은 해당 데이터가 없어 프록시만 표시됩니다.")
+            elif st.button("외국인·기관 실수급 조회 (네이버 금융)",
+                           key="t1_investor_run"):
+                with st.spinner("네이버 금융 투자자별 매매동향 조회 중..."):
+                    _inv_summary, _inv_daily = \
+                        fetch_naver_investor_detail(target_t1)
+                st.session_state["t1_investor_result"] = (
+                    target_t1, _inv_summary, _inv_daily, now_kst_str())
+            _inv_saved = st.session_state.get("t1_investor_result")
+            if kr_stock_code(target_t1) and _inv_saved and \
+                    _inv_saved[0] == target_t1:
+                _, _inv_summary, _inv_daily, _inv_at = _inv_saved
+                if _inv_summary is None or _inv_daily.empty:
+                    st.warning("투자자별 실수급을 조회하지 못했습니다. "
+                               "잠시 뒤 다시 눌러 보세요. (프록시 값으로 "
+                               "대신 채우지 않습니다)")
+                else:
+                    def _eok(v):
+                        return ("—" if v is None or pd.isna(v)
+                                else f"{v:+,.0f}억원")
+                    metric_row([
+                        ("외국인 5일 추정금액",
+                         _eok(_inv_summary.get("외국인 5일 추정금액(억원)"))),
+                        ("기관 5일 추정금액",
+                         _eok(_inv_summary.get("기관 5일 추정금액(억원)"))),
+                        ("개인 5일 추정금액",
+                         _eok(_inv_summary.get("개인 5일 추정금액(억원)"))),
+                        ("판정 (최근 5일)",
+                         str(_inv_summary.get("판정(최근5일)", "판정 불가"))),
+                        ("외국인 연속",
+                         str(_inv_summary.get("외국인 연속", "—"))),
+                        ("외국인보유율",
+                         "—" if pd.isna(_inv_summary.get("외국인보유율(%)"))
+                         else f"{_inv_summary['외국인보유율(%)']:.2f}%"),
+                    ], per_row=3)
+                    _proxy_score, _, _ = flow_proxy_score(flow_summary)
+                    st.markdown(
+                        '<div class="insight"><b>프록시 vs 실수급</b> — '
+                        + flow_proxy_real_alignment(_proxy_score, _inv_summary)
+                        + "</div>", unsafe_allow_html=True)
+                    _fig_inv = make_subplots(specs=[[{"secondary_y": True}]])
+                    _fig_inv.add_trace(go.Bar(
+                        x=_inv_daily["날짜"],
+                        y=_inv_daily["외국인 추정금액(억원)"],
+                        name="외국인 추정금액", marker_color=TEAL), secondary_y=False)
+                    _fig_inv.add_trace(go.Bar(
+                        x=_inv_daily["날짜"],
+                        y=_inv_daily["기관 추정금액(억원)"],
+                        name="기관 추정금액", marker_color=GOLD), secondary_y=False)
+                    _fig_inv.add_trace(go.Scatter(
+                        x=_inv_daily["날짜"],
+                        y=_inv_daily["외국인+기관 누적(억원)"],
+                        name="외국인+기관 누적 (조회 구간)",
+                        line=dict(color=NAVY, width=2.2)), secondary_y=True)
+                    _fig_inv.add_hline(y=0, line_color="#B9BEC7")
+                    _fig_inv.update_yaxes(title_text="일자별 추정금액 (억원)",
+                                          secondary_y=False)
+                    _fig_inv.update_yaxes(title_text="누적 추정금액 (억원)",
+                                          secondary_y=True, showgrid=False)
+                    _fig_inv.update_layout(barmode="group")
+                    st.plotly_chart(style_fig(
+                        _fig_inv, height=440,
+                        title=f"{target_t1} 외국인·기관 일자별 실수급 (최근 {len(_inv_daily)}거래일)"),
+                        width="stretch")
+                    st.caption("순매수·순매도가 섞여 음수가 되므로 이 차트에는 "
+                               "로그 축을 적용하지 않습니다. 누적선은 조회 "
+                               "구간 시작을 0으로 둔 값입니다.")
+                    _inv_show = _inv_daily.sort_values(
+                        "날짜", ascending=False).copy()
+                    _inv_show["날짜"] = _inv_show["날짜"].dt.strftime("%Y-%m-%d")
+                    st.dataframe(_inv_show.round(1), width="stretch",
+                                 hide_index=True)
+                    download_csv(_inv_show, "📥 외국인·기관 실수급 CSV",
+                                 f"{target_t1}_investor_flow.csv")
+                st.caption(f"기준일 {_inv_summary.get('기준일', '—') if _inv_summary else '—'}"
+                           f" · 조회 시각 {_inv_at} KST · 출처: 네이버 금융 "
+                           "투자자별 매매동향 (금액은 종가 기준 추정)")
             download_csv(df, "📥 분석 데이터 CSV 다운로드", f"{target_t1}_analysis.csv")
 
 # ---------------- [탭 2] 글로벌 비교 ----------------
