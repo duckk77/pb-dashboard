@@ -3674,6 +3674,136 @@ def chatbot_context_text(question, brief) -> str:
     return "\n".join(lines)
 
 # ============================================================
+# 2-2. 배당 진단 — 순수 계산 + 캐시 조회 (탭5)
+# ============================================================
+def dividend_summary(divs, last_price, end_date=None, window_start=None):
+    """배당 이력 -> TTM·지급 주기·완전한 연도 기준 성장/삭감 요약.
+
+    연 배당 성장률은 부분 연도(조회 시작 해·올해)를 빼고 계산한다.
+    예전에는 5년 창의 첫해·올해 합계를 그대로 비교해, 올해 지급이
+    아직 안 끝났다는 이유만으로 성장률이 음수로 보이는 왜곡이 있었다.
+    TTM 수익률은 최근 365일 실제 지급액 / 마지막 종가이며, 미래
+    배당을 보장하는 값이 아니다(화면에 명시).
+    """
+    empty = {"ttm_amount": np.nan, "ttm_yield_pct": np.nan,
+             "payments_ttm": 0, "frequency": "—", "annual": pd.Series(dtype=float),
+             "complete_annual": pd.Series(dtype=float),
+             "complete_cagr_pct": np.nan, "latest_complete_yoy_pct": np.nan,
+             "growth_years": 0, "cut_years": 0, "last_amount": np.nan,
+             "last_date": None}
+    if divs is None:
+        return empty
+    try:
+        s = pd.Series(divs, dtype=float)
+        s.index = pd.to_datetime(s.index)
+    except Exception:
+        return empty
+    s = s[np.isfinite(s.values)].sort_index()
+    if s.empty:
+        return empty
+    end = pd.Timestamp(end_date) if end_date is not None else s.index[-1]
+    if getattr(end, "tz", None) is not None:
+        end = end.tz_localize(None)
+    s = s[s.index <= end]
+    if s.empty:
+        return empty
+    ttm = s[s.index > end - pd.Timedelta(days=365)]
+    try:
+        price = float(last_price)
+    except (TypeError, ValueError):
+        price = np.nan
+    if len(s) > 1:
+        median_days = pd.Series(s.index).diff().dt.days.dropna().abs().median()
+        frequency = ("월배당" if median_days <= 35 else
+                     "분기배당" if median_days <= 100 else
+                     "반기배당" if median_days <= 200 else "연배당")
+    else:
+        frequency = "지급 1회"
+    annual = s.groupby(s.index.year).sum()
+    start = pd.Timestamp(window_start) if window_start is not None else s.index[0]
+    if getattr(start, "tz", None) is not None:
+        start = start.tz_localize(None)
+    complete = annual[[y for y in annual.index
+                       if pd.Timestamp(y, 1, 1) >= start.normalize()
+                       and pd.Timestamp(y, 12, 31) <= end.normalize()]]
+    cagr = np.nan
+    if len(complete) >= 2 and complete.iloc[0] > 0 and complete.iloc[-1] > 0:
+        span = int(complete.index[-1] - complete.index[0])
+        if span >= 1:
+            cagr = ((complete.iloc[-1] / complete.iloc[0]) ** (1 / span) - 1) * 100
+    growth_years = cut_years = 0
+    latest_yoy = np.nan
+    for prev_y, cur_y in zip(complete.index[:-1], complete.index[1:]):
+        if cur_y - prev_y != 1 or complete[prev_y] <= 0:
+            continue
+        yoy = (complete[cur_y] / complete[prev_y] - 1) * 100
+        latest_yoy = yoy
+        if yoy > 1:
+            growth_years += 1
+        elif yoy < -1:
+            cut_years += 1
+    return {"ttm_amount": float(ttm.sum()) if len(ttm) else 0.0,
+            "ttm_yield_pct": (float(ttm.sum()) / price * 100
+                              if price and np.isfinite(price) and price > 0 else np.nan),
+            "payments_ttm": int(len(ttm)), "frequency": frequency,
+            "annual": annual, "complete_annual": complete,
+            "complete_cagr_pct": cagr, "latest_complete_yoy_pct": latest_yoy,
+            "growth_years": growth_years, "cut_years": cut_years,
+            "last_amount": float(s.iloc[-1]), "last_date": s.index[-1]}
+
+
+def dividend_spread_text(summary, benchmark_label, benchmark_pct):
+    """TTM 배당수익률과 국채금리의 차이 문장. 금리가 없으면 비교 불가."""
+    y = (summary or {}).get("ttm_yield_pct", np.nan)
+    if y is None or not np.isfinite(y):
+        return "TTM 배당수익률을 계산할 수 없어 국채금리와 비교할 수 없습니다."
+    if benchmark_pct is None or not np.isfinite(benchmark_pct):
+        return (f"TTM 배당수익률은 {y:.2f}%입니다. {benchmark_label} 조회가 "
+                "안 돼 금리 대비 스프레드는 표시하지 않습니다.")
+    spread = y - float(benchmark_pct)
+    direction = "높습니다" if spread >= 0 else "낮습니다"
+    text = (f"TTM 배당수익률 {y:.2f}%는 {benchmark_label} "
+            f"{float(benchmark_pct):.2f}%보다 {abs(spread):.2f}%p {direction}. "
+            "배당은 확정 이자가 아니며 삭감될 수 있어, 스프레드만으로 "
+            "채권보다 유리하다고 볼 수 없습니다.")
+    cuts = (summary or {}).get("cut_years", 0)
+    if cuts:
+        text += f" 완전한 연도 기준 배당 삭감이 {cuts}회 있었습니다."
+    return text
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_dividend_history(ticker_yf, start_date_str):
+    """탭5 주가·배당 이력 (6시간 캐시).
+
+    Streamlit은 탭을 열지 않아도 모든 탭 코드를 실행하므로, 예전처럼
+    캐시 없이 5년치 주가와 배당을 매 실행마다 다시 받으면 다른 탭을
+    조작할 때도 이 조회가 반복됐다. 주가 조회 실패는 예외로 올려
+    캐시에 남기지 않는다(일시 실패가 6시간 굳는 것 방지).
+    """
+    if yf is None:
+        raise RuntimeError("yfinance를 불러오지 못했습니다.")
+    tk = yf.Ticker(ticker_yf)
+    df_price = yf.download(ticker_yf, start=start_date_str, progress=False,
+                           auto_adjust=False)
+    if df_price is not None and isinstance(df_price.columns, pd.MultiIndex):
+        df_price.columns = df_price.columns.get_level_values(0)
+    if df_price is None or df_price.empty or "Close" not in df_price.columns:
+        raise RuntimeError("주가 데이터를 불러오지 못했습니다.")
+    if getattr(df_price.index, "tz", None) is not None:
+        df_price.index = df_price.index.tz_localize(None)
+    divs = tk.dividends
+    if divs is None or len(divs) == 0 or not isinstance(divs.index, pd.DatetimeIndex):
+        try:
+            divs = pd.Series(divs, dtype=float)
+            divs.index = pd.to_datetime(divs.index)
+        except Exception:
+            divs = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+    if getattr(divs.index, "tz", None) is not None:
+        divs.index = divs.index.tz_localize(None)
+    return df_price, divs
+
+# ============================================================
 # 3. 탭 구성
 # ============================================================
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
@@ -4559,34 +4689,14 @@ with tab5:
             st.warning("yfinance를 불러오지 못해 배당 조회를 할 수 없습니다.")
         elif target_t5 and yf is not None:
             ticker_yf = get_yf_ticker(target_t5)
-            tk = yf.Ticker(ticker_yf)
             try:
-                df_price = yf.download(ticker_yf, start=start_date_5y, end=end_date, progress=False, auto_adjust=False)
+                df_price, divs = fetch_dividend_history(
+                    ticker_yf, normalize_start_date(start_date_5y))
             except Exception:
-                df_price = pd.DataFrame()
-            if df_price is not None and isinstance(df_price.columns, pd.MultiIndex):
-                df_price.columns = df_price.columns.get_level_values(0)
-            if df_price is None or df_price.empty:
+                df_price, divs = pd.DataFrame(), pd.Series(
+                    dtype=float, index=pd.DatetimeIndex([]))
                 st.warning(f"'{target_t5}' 주가 데이터를 불러오지 못했습니다. 티커를 확인하거나 잠시 후 다시 시도해 주세요.")
             if df_price is not None and not df_price.empty:
-                if getattr(df_price.index, "tz", None) is not None:
-                    df_price.index = df_price.index.tz_localize(None)
-                try:
-                    divs = tk.dividends
-                except Exception:
-                    divs = pd.Series(dtype=float)
-                if divs is None:
-                    divs = pd.Series(dtype=float)
-                # 배당 이력이 없거나 조회가 실패하면 yfinance가 날짜가 아닌
-                # RangeIndex인 빈 시리즈를 줄 수 있다. 그대로 두면 아래
-                # 날짜 비교에서 앱 전체가 크래시한다(로컬 스모크에서 확인됨).
-                if len(divs) == 0 or not isinstance(divs.index, pd.DatetimeIndex):
-                    try:
-                        divs.index = pd.to_datetime(divs.index)
-                    except Exception:
-                        divs = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
-                if getattr(divs.index, "tz", None) is not None:
-                    divs.index = divs.index.tz_localize(None)
                 divs_5y = divs[divs.index >= start_date_5y] if len(divs) else divs
                 is_kr = ticker_yf.endswith((".KS", ".KQ"))
                 unit = "원" if is_kr else "$"
@@ -4618,18 +4728,33 @@ with tab5:
                 if not div_plot_data.empty:
                     div_table = div_plot_data.copy().sort_index(ascending=False)
                     raw_yields = (div_table["Amount"] / div_table["Close"]) * 100
-                    if len(divs_5y) > 1:
-                        median_days = pd.Series(divs_5y.index).diff().dt.days.dropna().abs().median()
-                        freq_n = 12 if median_days <= 35 else (4 if median_days <= 100 else (2 if median_days <= 200 else 1))
-                    else:
-                        freq_n = 1
-                    avg_annual_yield = raw_yields.mean() * freq_n
-                    # 배당 성장률 (신규)
-                    annual_div = divs_5y.groupby(divs_5y.index.year).sum()
-                    growth_txt = "—"
-                    if len(annual_div) >= 2 and annual_div.iloc[0] > 0:
-                        yrs = len(annual_div) - 1
-                        growth_txt = f"{((annual_div.iloc[-1]/annual_div.iloc[0])**(1/yrs)-1)*100:+.1f}% / 년"
+                    _last_close = df_price["Close"].dropna().iloc[-1]
+                    _div_sum = dividend_summary(
+                        divs_5y, _last_close, end_date=df_price.index[-1],
+                        window_start=start_date_5y)
+                    annual_div = _div_sum["annual"]
+                    _cagr = _div_sum["complete_cagr_pct"]
+                    growth_txt = (f"{_cagr:+.1f}% / 년" if np.isfinite(_cagr)
+                                  else "— (완전한 연도 부족)")
+                    # 배당수익률을 같은 통화권의 국채금리와 나란히 본다.
+                    # 한국 3년물은 FRED 월간 시리즈라 기준일이 늦을 수 있어
+                    # 기준일을 캡션에 그대로 적는다.
+                    _bench_label = ("한국 3년물 국채금리" if is_kr
+                                    else "미국 10년물 국채금리")
+                    _bench_pct, _bench_asof = np.nan, None
+                    try:
+                        _bench_df = fetch_data(
+                            _bench_label, end_date - pd.Timedelta(days=730))
+                        if _bench_df is not None and not _bench_df.empty:
+                            _bench_s = _bench_df["Close"].dropna()
+                            if len(_bench_s):
+                                _bench_pct = float(_bench_s.iloc[-1])
+                                _bench_asof = _bench_s.index[-1]
+                    except Exception:
+                        pass
+                    _spread = (_div_sum["ttm_yield_pct"] - _bench_pct
+                               if np.isfinite(_div_sum["ttm_yield_pct"])
+                               and np.isfinite(_bench_pct) else np.nan)
                     show = pd.DataFrame({
                         "배당금": div_table["Amount"], "배당락일 주가": div_table["Close"],
                         "1회 지급수익률(%)": raw_yields,
@@ -4638,21 +4763,46 @@ with tab5:
                     st.markdown("#### 최근 5년 배당 내역")
                     st.dataframe(show.round(4), width="stretch")
                     metric_row([
+                        ("TTM 배당금 (최근 365일)",
+                         f"{_div_sum['ttm_amount']:,.2f} {unit}"),
+                        ("TTM 배당수익률",
+                         f"{_div_sum['ttm_yield_pct']:.2f}%"
+                         if np.isfinite(_div_sum["ttm_yield_pct"]) else "—"),
+                        (f"{_bench_label} 대비",
+                         f"{_spread:+.2f}%p" if np.isfinite(_spread) else "—"),
+                        ("지급 주기 · TTM 지급",
+                         f"{_div_sum['frequency']} · {_div_sum['payments_ttm']}회"),
+                        ("연 배당 성장률 (완전한 연도)",
+                         growth_txt),
+                        ("성장 / 삭감 연도 (완전한 연도)",
+                         f"{_div_sum['growth_years']}회 / {_div_sum['cut_years']}회"),
                         ("5년 누적 배당금", f"{divs_5y.sum():,.2f} {unit}"),
                         ("회당 평균 배당금", f"{divs_5y.mean():,.2f} {unit}"),
-                        ("평균 연간 수익률", f"{avg_annual_yield:.2f}%"),
-                        ("지급 횟수", f"{len(divs_5y)}회"),
-                        ("연 배당 성장률", growth_txt),
+                        ("5년 지급 횟수", f"{len(divs_5y)}회"),
                     ], per_row=3)
-                    # 연도별 배당금 (신규)
+                    st.markdown(
+                        '<div class="insight"><b>금리 대비 배당</b> — '
+                        + dividend_spread_text(_div_sum, _bench_label, _bench_pct)
+                        + "</div>", unsafe_allow_html=True)
+                    st.caption(
+                        f"TTM은 주가 {asof_label(df_price.index[-1])} 기준 최근 "
+                        f"365일 실제 지급액입니다(미래 배당 보장 아님). "
+                        f"{_bench_label} {asof_label(_bench_asof, kind='결정값')} · "
+                        "출처: Yahoo Finance 배당 이력 · FRED 금리 · "
+                        "주가·배당 조회는 최대 6시간 캐시됩니다.")
+                    # 연도별 배당금: 부분 연도는 금색으로 구분한다
                     if len(annual_div) >= 1:
+                        _complete_years = set(_div_sum["complete_annual"].index)
+                        _bar_colors = [NAVY if y in _complete_years else GOLD
+                                       for y in annual_div.index]
                         fa = go.Figure(go.Bar(x=annual_div.index.astype(str), y=annual_div.values,
-                                              marker_color=NAVY, name="연간 배당 합계"))
+                                              marker_color=_bar_colors, name="연간 배당 합계"))
                         fa.add_trace(go.Scatter(x=annual_div.index.astype(str), y=annual_div.cumsum(),
                                                 name="누적 배당", line=dict(color=GOLD, width=2.2), yaxis="y2"))
                         fa.update_layout(yaxis2=dict(overlaying="y", side="right", showgrid=False))
                         st.plotly_chart(style_fig(fa, height=380, title="연도별 배당금 · 누적 배당"), width="stretch")
-                        st.caption("막대 차트는 로그 축에서 막대 길이가 왜곡돼 로그 토글을 달지 않았습니다.")
+                        st.caption("금색 막대는 조회 시작 해·올해 같은 부분 연도라 성장률 계산에서 제외했습니다. "
+                                   "막대 차트는 로그 축에서 막대 길이가 왜곡돼 로그 토글을 달지 않았습니다.")
                 else:
                     st.info("최근 5년 내 배당 지급 이력이 없습니다.")
 
