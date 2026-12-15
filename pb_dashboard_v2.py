@@ -2807,11 +2807,19 @@ def _fetch_daily_info(name):
     except Exception:
         return None
 
+# 백테스트 계산 로직·반환 구조가 바뀌면 이 버전을 올린다. 캐시 키에
+# 포함돼 있어, 올리는 즉시 기존 6시간 캐시(데일리 브리핑 1시간 캐시 포함)가
+# 무효화되고 새 로직으로 다시 계산한다.
+# v2-detail: 리밸런싱·월별 상세 기록 포함 (2026-12-15 상세보기)
+BACKTEST_CACHE_VERSION = "v2-detail"
+
 def backtest_cache_key(bucket_name, day) -> str:
-    """버킷 백테스트 캐시 키: 버킷 + 날짜(KST). 백테스트는 월말 리밸런싱
-    시뮬레이션이라 하루 안에 결과가 거의 안 바뀌므로, 데일리 브리핑
-    1시간 캐시가 만료돼도 백테스트(약 12초)는 다시 계산하지 않는다."""
-    return f"{bucket_name}|{day}"
+    """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
+    월말 리밸런싱 시뮬레이션이라 하루 안에 결과가 거의 안 바뀌므로,
+    데일리 브리핑 1시간 캐시가 만료돼도 백테스트(약 12초)는 다시
+    계산하지 않는다. 단 계산 로직이 바뀌면 BACKTEST_CACHE_VERSION을
+    올려 옛 결과가 최대 6시간 남아 있지 않게 한다."""
+    return f"{bucket_name}|{day}|{BACKTEST_CACHE_VERSION}"
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _cached_bucket_backtest(bucket_name, day_key):
@@ -2895,13 +2903,15 @@ def _daily_price_retry(name, start_date):
         return None
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_daily_briefing():
+def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     """데일리 브리핑용 데이터를 한 번에 조회(1시간 캐시).
     반환: {"fetched_at", "index_rows", "regime_score", "regime_label",
            "regime_top", "picks_us", "picks_kr", "movers_up", "movers_down",
            "failed", "asof"} — 실패한 항목은 failed에 모아 화면에 알린다.
     지수·레짐·종목 가격을 병렬로 받고, 수급·info도 병렬로 받는다.
-    탭을 열 때마다 새로 조회하지 않고 캐시를 재사용한다."""
+    탭을 열 때마다 새로 조회하지 않고 캐시를 재사용한다.
+    backtest_version은 캐시 키 전용 인자다 — 백테스트 로직 버전을 올리면
+    브리핑 캐시도 함께 무효화돼 옛 백테스트 결과가 남지 않는다."""
     fetched_at = now_kst_str()
     out = {"fetched_at": fetched_at, "index_rows": pd.DataFrame(),
            "regime_score": None, "regime_label": "판단 불가", "regime_top": [],
@@ -4484,7 +4494,7 @@ with tab9:
                 "급등·급락 종목을 한 화면에 모읍니다. '데일리 불러오기'를 눌러 주세요.")
     else:
         with st.spinner("데일리 자료 조회 중... (지수·레짐·추천 종목 병렬 조회)"):
-            brief = fetch_daily_briefing()
+            brief = fetch_daily_briefing(BACKTEST_CACHE_VERSION)
         _elapsed = brief.get("elapsed_sec")
         _timing_txt = format_section_timings(brief.get("timings", {}))
         st.caption(f"조회 시각 {brief['fetched_at']} KST · 지수 {brief.get('index_asof', '기준일 미상')} · "
@@ -4629,23 +4639,29 @@ with tab9:
                 with st.expander(f"🔍 {bname} 버킷 백테스트 상세보기 — 리밸런싱 기록·월별 수익률·계산 근거"):
                     st.markdown("**규칙·점수 산식**")
                     st.markdown(BUCKET_RULE_DETAIL.get(bname, ""))
-                    st.markdown(
-                        f"**방법** — 매월 말, 그날까지의 데이터만으로 유니버스 "
-                        f"{len(bt.get('universe', []))}종목의 점수를 계산해 상위 "
-                        f"{bt.get('n_holdings', 5)}종목을 동일 비중으로 다음 달 말까지 보유합니다. "
-                        f"첫 리밸런싱 {bt.get('first_rebalance', '—')}, 보유 기간 "
-                        f"{bt['months']}개, 데이터 기준일 {bt['end']} 종가까지. "
-                        "종목에 결측일이 있으면 그날은 보유 종목끼리 비중을 다시 나눕니다.")
+                    _uni = bt.get("universe") or []
+                    _method = ("**방법** — 매월 말, 그날까지의 데이터만으로 "
+                               + (f"유니버스 {len(_uni)}종목의 " if _uni else "유니버스 종목의 ")
+                               + f"점수를 계산해 상위 {bt.get('n_holdings', 5)}종목을 "
+                                 "동일 비중으로 다음 달 말까지 보유합니다. ")
+                    if bt.get("first_rebalance"):
+                        _method += f"첫 리밸런싱 {bt['first_rebalance']}, "
+                    _method += (f"보유 기간 {bt['months']}개, 데이터 기준일 "
+                                f"{bt['end']} 종가까지. 종목에 결측일이 있으면 "
+                                "그날은 보유 종목끼리 비중을 다시 나눕니다.")
+                    st.markdown(_method)
                     if bname == "시황" and not bt.get("regime_applied", True):
                         st.caption("⚠️ 과거 레짐 점수를 계산하지 못해 이번 백테스트는 "
                                    "레짐 적합을 중립으로 두고 계산했습니다.")
-                    st.markdown("**유니버스** — " + ", ".join(bt.get("universe", [])))
+                    if _uni:
+                        st.markdown("**유니버스** — " + ", ".join(_uni))
                     st.markdown("**한계** — 거래비용·세금·슬리피지 미반영, 현재 유니버스 "
                                 "기준이라 생존 편향 있음, 배당 재투자 미반영(가격 수익률), "
                                 "과거 성과가 미래 수익을 보장하지 않습니다.")
                     if _monthly is None or _monthly.empty:
-                        st.caption("상세 기록은 백테스트 캐시가 갱신된 뒤(최대 6시간) "
-                                   "표시됩니다. 위 요약 지표는 기존 계산 결과입니다.")
+                        st.caption("상세 기록이 없는 이전 계산 결과라 월별 표·"
+                                   "리밸런싱 기록은 표시할 수 없습니다. "
+                                   "위 요약 지표는 기존 계산 결과입니다.")
                     if _monthly is not None and not _monthly.empty:
                         st.markdown(f"**월별(보유 기간별) 수익률** — 승률 "
                                     f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
