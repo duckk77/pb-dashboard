@@ -5,6 +5,7 @@ PB 전문 투자 대시보드 v2 - 세련된 Private Banking 스타일 리디자
 """
 import datetime
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -3220,7 +3221,9 @@ def _fetch_daily_info(name):
 # v3-pension-etf: 연금계좌용 국내상장 ETF 버킷·백테스트 추가 (2026-12-16)
 # v4-numpy-scores: 버킷 점수 계산을 numpy로 교체해 콜드 조회 단축
 #   (산식 동일, 부동소수 경계값까지 새 계산으로 다시 계산하게 버전 상향)
-BACKTEST_CACHE_VERSION = "v4-numpy-scores"
+# v5-shared-dataset: 3개 버킷이 백테스트 3년치 데이터셋을 한 번만 받아
+#   공유 (값은 동일, 새 조회 경로로 다시 계산하게 버전 상향)
+BACKTEST_CACHE_VERSION = "v5-shared-dataset"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3229,6 +3232,56 @@ def backtest_cache_key(bucket_name, day) -> str:
     계산하지 않는다. 단 계산 로직이 바뀌면 BACKTEST_CACHE_VERSION을
     올려 옛 결과가 최대 6시간 남아 있지 않게 한다."""
     return f"{bucket_name}|{day}|{BACKTEST_CACHE_VERSION}"
+
+def backtest_dataset_names(fetch_names, benchmark_tickers):
+    """백테스트 데이터셋에 필요한 이름 합집합(중복 제거, 순서 유지).
+
+    기술적·매크로 버킷은 레짐 팩터가 필요 없고 시황만 필요하지만,
+    3개 버킷이 데이터셋 하나를 공유하려면 합집합을 한 번 받는 편이
+    버킷마다 유니버스 전체를 다시 받는 것보다 훨씬 싸다."""
+    names = (list(fetch_names) + list(DAILY_BUCKET_MACRO.values())
+             + list(benchmark_tickers)
+             + [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"]
+             + ["구리 선물 (Copper)"])
+    return list(dict.fromkeys(names))
+
+# 버킷 백테스트 3개는 병렬로 도는데, 각자 fetch_data를 부르면 같은
+# 종목·같은 시작일을 동시에 요청해 st.cache_data 미스가 겹치고 같은
+# 3년치를 최대 3번씩 다운로드했다(콜드 조회 주식 버킷 구간 26초의
+# 주요 원인). 데이터셋 조회를 잠금으로 직렬화하고 실행 내 메모에
+# 남겨, 먼저 받은 버킷의 데이터를 나머지 버킷이 그대로 재사용한다.
+# 메모는 30분(fetch_data 캐시와 같은 수명)이라 오래된 데이터가
+# 백테스트 6시간 캐시보다 더 오래 굳지 않는다.
+_BACKTEST_DATASET_LOCK = threading.Lock()
+_BACKTEST_DATASET_MEMO = {}
+
+def _shared_backtest_dataset(names, start):
+    """이름 목록의 3년치+워밍업 데이터를 한 번만 받아 공유한다.
+
+    동시 호출은 잠금에서 기다렸다가 같은 결과를 받는다. 전부 실패하면
+    메모에 남기지 않아 다음 호출이 다시 시도한다."""
+    key = (tuple(names), normalize_start_date(start))
+    with _BACKTEST_DATASET_LOCK:
+        hit = _BACKTEST_DATASET_MEMO.get(key)
+        if hit is not None and time.time() - hit[0] < 1800:
+            return hit[1]
+        fetched = {}
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            futs = {ex.submit(fetch_data, n, start): n for n in names}
+            for fut in as_completed(futs):
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = None
+                if res is not None and not res.empty and "Close" in res.columns:
+                    fetched[futs[fut]] = res
+        if fetched:
+            now_ts = time.time()
+            for old_key in [k for k, v in _BACKTEST_DATASET_MEMO.items()
+                            if now_ts - v[0] >= 1800]:
+                del _BACKTEST_DATASET_MEMO[old_key]
+            _BACKTEST_DATASET_MEMO[key] = (now_ts, fetched)
+        return fetched
 
 def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
     """버킷 백테스트 공통 실행부 (주식·연금 ETF 공용).
@@ -3244,22 +3297,11 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
     # 시작 전 데이터가 필요하다. 예전엔 3년치만 받아 초기 몇 달은
     # 데이터 부족으로 전 종목 0점(유니버스 순서대로 선정)이었다.
     start = pd.Timestamp.now() - pd.Timedelta(days=3 * 365 + 450)
-    names = ([fetch_map[n] for n in universe]
-             + list(DAILY_BUCKET_MACRO.values()) + list(benchmark_tickers))
-    if bucket_name == "시황":
-        # 과거 레짐 점수용 팩터 (탭2 REGIME_FACTORS와 같은 구성)
-        names += [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"]
-        names += ["구리 선물 (Copper)"]
-    fetched = {}
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        futs = {ex.submit(fetch_data, n, start): n for n in dict.fromkeys(names)}
-        for fut in as_completed(futs):
-            try:
-                res = fut.result()
-            except Exception:
-                res = None
-            if res is not None and not res.empty and "Close" in res.columns:
-                fetched[futs[fut]] = res
+    # 3개 버킷이 같은 데이터셋을 공유한다(합집합 한 번 조회).
+    # 시황 버킷의 과거 레짐 팩터도 합집합에 포함돼 있다.
+    names = backtest_dataset_names([fetch_map[n] for n in universe],
+                                   benchmark_tickers)
+    fetched = _shared_backtest_dataset(names, start)
     ohlcv = {n: fetched[fetch_map[n]] for n in universe
              if fetch_map[n] in fetched}
     macro = {lab: pd.Series(fetched[mk]["Close"]).dropna()
