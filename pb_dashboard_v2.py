@@ -922,16 +922,59 @@ def macro_sensitivity(stock_prices: pd.Series, macro_series: dict,
     베타 해석: 매크로가 1단위(pct면 1%, diff면 1%p) 움직일 때 종목 수익률(%p).
     """
     transforms = transforms or {}
-    stock_ret = pd.Series(stock_prices).pct_change()
-    y_all = stock_ret.to_numpy(dtype=float)
+    # 백테스트에서 월말×종목마다 수천 번 호출되는 함수라 pandas 연산
+    # (pct_change·reindex·Series 생성)을 numpy로 바꿨다. 값은 기존과 같다:
+    # 종목 수익률은 결측 구간을 직전 값으로 채운 pct_change(pad)와 같게,
+    # 매크로는 결측을 제거한 뒤 변화량을 구해 종목 날짜에 맞춘다.
+    if isinstance(stock_prices, pd.Series):
+        stock_index = stock_prices.index
+        raw = stock_prices.to_numpy(dtype=float)
+    else:
+        raw = np.asarray(stock_prices, dtype=float)
+        stock_index = pd.RangeIndex(len(raw))
+    filled = raw
+    if np.isnan(raw).any():
+        filled = raw.copy()
+        last_valid = np.nan
+        for i in range(len(filled)):
+            if np.isnan(filled[i]):
+                filled[i] = last_valid
+            else:
+                last_valid = filled[i]
+    y_all = np.full(len(raw), np.nan)
+    if len(raw) > 1:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            y_all[1:] = filled[1:] / filled[:-1] - 1
     rows = []
     for label, series in macro_series.items():
-        s = pd.Series(series).dropna()
-        if len(s) < 30:
+        if isinstance(series, pd.Series):
+            s_index = series.index
+            s_vals = series.to_numpy(dtype=float)
+        else:
+            s_vals = np.asarray(series, dtype=float)
+            s_index = pd.RangeIndex(len(s_vals))
+        if np.isnan(s_vals).any():
+            keep = ~np.isnan(s_vals)
+            s_vals, s_index = s_vals[keep], s_index[keep]
+        if len(s_vals) < 30:
             continue
-        change = s.diff() if transforms.get(label) == "diff" else s.pct_change()
-        # concat+dropna와 같은 정렬을 reindex로 한다(백테스트에서 수천 번 호출됨).
-        x_all = change.reindex(stock_ret.index).to_numpy(dtype=float)
+        change = np.full(len(s_vals), np.nan)
+        if transforms.get(label) == "diff":
+            change[1:] = np.diff(s_vals)
+        else:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                change[1:] = s_vals[1:] / s_vals[:-1] - 1
+        if s_index.equals(stock_index):
+            x_all = change
+        elif s_index.is_unique and stock_index.is_unique:
+            pos = stock_index.get_indexer(s_index)
+            x_all = np.full(len(raw), np.nan)
+            hit = pos >= 0
+            x_all[pos[hit]] = change[hit]
+        else:
+            # 중복 날짜는 기존 reindex 동작(오류 포함)을 그대로 따른다.
+            x_all = pd.Series(change, index=s_index) \
+                .reindex(stock_index).to_numpy(dtype=float)
         ok = ~(np.isnan(x_all) | np.isnan(y_all))
         x, y = x_all[ok], y_all[ok]
         if len(x) < 30:
@@ -940,18 +983,25 @@ def macro_sensitivity(stock_prices: pd.Series, macro_series: dict,
         if x_std == 0:
             continue
         xc, yc = x - x.mean(), y - y.mean()
-        beta = float((xc * yc).sum() / (xc * xc).sum())
-        corr = float((xc * yc).sum() / np.sqrt((xc * xc).sum() * (yc * yc).sum())) \
-            if (yc * yc).sum() > 0 else np.nan
+        sxy = float((xc * yc).sum())
+        sxx = float((xc * xc).sum())
+        syy = float((yc * yc).sum())
+        beta = sxy / sxx
+        corr = sxy / np.sqrt(sxx * syy) if syy > 0 else np.nan
         rows.append({
             "매크로": label,
             "베타": round(float(beta), 4),
-            "상관계수": round(corr, 3),
-            "R²": round(corr ** 2, 3),
+            "상관계수": round(float(corr), 3),
+            "R²": round(float(corr) ** 2, 3),
             "1σ 충격 시 예상수익률(%)": round(float(beta * x_std * 100), 2),
             "관측수": len(x),
         })
-    return pd.DataFrame(rows).sort_values("R²", ascending=False).reset_index(drop=True) if rows else pd.DataFrame()
+    if not rows:
+        return pd.DataFrame()
+    # R² 내림차순, 결측 R²는 뒤로 (기존 sort_values와 같은 순서 규칙)
+    rows.sort(key=lambda r: (np.isnan(r["R²"]),
+                             -r["R²"] if not np.isnan(r["R²"]) else 0.0))
+    return pd.DataFrame(rows).reset_index(drop=True)
 
 def lead_lag_correlation(stock_prices: pd.Series, macro_series: pd.Series,
                          transform: str = "pct", max_lag: int = 20) -> pd.DataFrame:
@@ -1025,6 +1075,11 @@ def flow_summary_fast(df: pd.DataFrame) -> dict:
     high = df["High"].to_numpy(dtype=float) if "High" in df.columns else close
     low = df["Low"].to_numpy(dtype=float) if "Low" in df.columns else close
     n = len(close)
+    # 요약 지표는 전부 최근 20일(OBV 변화는 그 직전 종가까지)만 쓴다.
+    # 긴 윈도우(백테스트 252일)를 전부 계산하지 않게 마지막 22일만 남긴다.
+    # 길이 판정(n)은 원래 길이를 그대로 써서 값이 달라지지 않는다.
+    if n > 22:
+        close, vol, high, low = close[-22:], vol[-22:], high[-22:], low[-22:]
     def _last_roll_sum(a, w):
         return float(a[-w:].sum()) if n >= w else np.nan
     # OBV 20일 변화: 최근 20일 sign(종가변화)*거래량 합과 같다
@@ -1203,17 +1258,26 @@ def daily_pick_metrics(close: pd.Series, flow_summary: dict,
                        info_row: dict | None = None) -> dict:
     """종목 종가 시리즈 + 수급 요약 + 스크리너 행 -> 추천 점수용 지표 dict.
     반환값이 부족하면(관측일 < 65일) None을 돌려 추천에서 제외한다."""
-    s = pd.Series(close).dropna() if close is not None else pd.Series(dtype=float)
-    if len(s) < 65:
+    if close is None:
         return None
+    vals = (close.to_numpy(dtype=float) if isinstance(close, pd.Series)
+            else np.asarray(close, dtype=float))
+    vals = vals[~np.isnan(vals)]
+    if len(vals) < 65:
+        return None
+    # 지표는 전부 최근 64일(3개월 수익률) 안에서 계산된다.
+    vals = vals[-64:]
     flow = flow_summary or {}
     def _ret(days):
-        if len(s) <= days:
+        if len(vals) <= days:
             return np.nan
-        return float(s.iloc[-1] / s.iloc[-days - 1] - 1)
-    ma20 = float(s.tail(20).mean()); ma60 = float(s.tail(60).mean())
-    last = float(s.iloc[-1])
-    vol60 = float(s.pct_change().tail(60).std() * np.sqrt(252)) if len(s) >= 61 else np.nan
+        return float(vals[-1] / vals[-days - 1] - 1)
+    ma20 = float(vals[-20:].mean()); ma60 = float(vals[-60:].mean())
+    last = float(vals[-1])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rets60 = (vals[1:] / vals[:-1] - 1)[-60:]
+    vol60 = float(np.nanstd(rets60, ddof=1) * np.sqrt(252)) \
+        if len(vals) >= 61 else np.nan
     info_row = info_row or {}
     return {
         "1개월 수익률(%)": _ret(21) * 100,
@@ -1359,29 +1423,47 @@ def daily_top_picks(picks_df: pd.DataFrame, market: str, n: int = 5) -> pd.DataF
 # 정직하게 만들 수 없어 제외했다. 종합 Top 10 표는 별도로 유지한다.
 
 def rsi_value(close: pd.Series, period: int = 14) -> float:
-    """Wilder RSI 마지막 값 (0~100). 데이터가 부족하면 NaN."""
-    s = pd.Series(close).dropna().astype(float)
-    if len(s) < period + 2:
+    """Wilder RSI 마지막 값 (0~100). 데이터가 부족하면 NaN.
+
+    pandas ewm(alpha=1/period, adjust=False)과 같은 재귀를 numpy 값으로
+    직접 돌린다(백테스트에서 종목×월말마다 호출돼 pandas 연산이 병목이었다).
+    첫 변화량이 지수평균의 시작값이 되는 규칙도 기존과 같다."""
+    vals = (close.to_numpy(dtype=float) if isinstance(close, pd.Series)
+            else np.asarray(close, dtype=float))
+    vals = vals[~np.isnan(vals)]
+    if len(vals) < period + 2:
         return np.nan
-    delta = s.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi = 100 - 100 / (1 + rs)
-    v = float(rsi.iloc[-1])
-    return 100.0 if np.isnan(v) and (loss.iloc[-1] == 0 and gain.iloc[-1] > 0) else v
+    alpha = 1.0 / period
+    gain = loss = 0.0
+    for i in range(1, len(vals)):
+        delta = vals[i] - vals[i - 1]
+        g = delta if delta > 0 else 0.0
+        l = -delta if delta < 0 else 0.0
+        if i == 1:
+            gain, loss = g, l
+        else:
+            gain += alpha * (g - gain)
+            loss += alpha * (l - loss)
+    if loss == 0:
+        return 100.0 if gain > 0 else np.nan
+    rs = gain / loss
+    return float(100 - 100 / (1 + rs))
 
 def bucket_technical_score(close: pd.Series) -> tuple:
     """기술적 버킷 점수 0~100 + 근거/주의. 모멘텀·이평·RSI만 쓴다.
     - 1개월 수익률 40점, 3개월 수익률 25점, 이평 위 15점, RSI 적정 구간 20점.
     RSI 40~70이면 적정, 70 초과는 과열(감점·주의), 30 미만은 과매도(주의)."""
-    s = pd.Series(close).dropna().astype(float) if close is not None else pd.Series(dtype=float)
+    if close is None:
+        return 0.0, [], ["데이터 부족(65일 미만)"]
+    s = (close.to_numpy(dtype=float) if isinstance(close, pd.Series)
+         else np.asarray(close, dtype=float))
+    s = s[~np.isnan(s)]
     if len(s) < 65:
         return 0.0, [], ["데이터 부족(65일 미만)"]
     reasons, cautions = [], []
     score = 0.0
     def _ret(days):
-        return float(s.iloc[-1] / s.iloc[-days - 1] - 1) if len(s) > days else np.nan
+        return float(s[-1] / s[-days - 1] - 1) if len(s) > days else np.nan
     r1, r3 = _ret(21), _ret(63)
     if not np.isnan(r1):
         score += float(np.clip((r1 + 0.10) / 0.25, 0, 1)) * 40
@@ -1393,10 +1475,10 @@ def bucket_technical_score(close: pd.Series) -> tuple:
         score += float(np.clip((r3 + 0.20) / 0.50, 0, 1)) * 25
         if r3 >= 0.10:
             reasons.append(f"3개월 +{r3*100:.1f}% 추세 유지")
-    last = float(s.iloc[-1])
-    if last > float(s.tail(20).mean()):
+    last = float(s[-1])
+    if last > float(s[-20:].mean()):
         score += 8; reasons.append("20일 이평 위")
-    if last > float(s.tail(60).mean()):
+    if last > float(s[-60:].mean()):
         score += 7; reasons.append("60일 이평 위")
     rsi = rsi_value(s)
     if not np.isnan(rsi):
@@ -1482,27 +1564,34 @@ def bucket_macro_score(close: pd.Series, macro_series: dict,
     방향과 베타 부호가 맞으면(기대 수익률 양수) 가점한다.
     기대 수익률 = Σ 베타 × 최근 20일 매크로 변화, 점수 = 50 + 5 × 기대(%p)로
     [-10%p, +10%p] 구간을 0~100점으로 바꾼다. R² < 0.05인 매크로는 제외한다."""
-    s = pd.Series(close).dropna().astype(float) if close is not None else pd.Series(dtype=float)
+    if close is None:
+        return 0.0, [], ["데이터 부족"], []
+    # 종목 날짜 인덱스는 매크로 정렬에 필요해 시리즈로 유지한다(결측 제거).
+    s = close.dropna() if isinstance(close, pd.Series) \
+        else pd.Series(close).dropna()
     if len(s) < 65 or not macro_series:
         return 0.0, [], ["데이터 부족"], []
     sens = macro_sensitivity(s, macro_series, transforms or {})
     if sens.empty:
         return 0.0, [], ["매크로 민감도를 계산하지 못했습니다"], []
     contribs, reasons, cautions = [], [], []
-    for _, row in sens.iterrows():
-        if float(row["R²"]) < 0.05:
+    # iterrows는 행마다 Series를 만들어 백테스트에서 느렸다. 열 단위로 읽는다.
+    for label, beta_v, r2_v in zip(sens["매크로"], sens["베타"], sens["R²"]):
+        if float(r2_v) < 0.05:
             continue
-        label = row["매크로"]
-        series = pd.Series(macro_series[label]).dropna().astype(float)
+        _m = macro_series[label]
+        series = (_m.to_numpy(dtype=float) if isinstance(_m, pd.Series)
+                  else np.asarray(_m, dtype=float))
+        series = series[~np.isnan(series)]
         if len(series) < 21:
             continue
         if (transforms or {}).get(label) == "diff":
-            change = float(series.iloc[-1] - series.iloc[-21])
+            change = float(series[-1] - series[-21])
         else:
-            prev = float(series.iloc[-21])
-            change = float(series.iloc[-1] / prev - 1) if prev != 0 else 0.0
-        expected = float(row["베타"]) * change * 100  # %p 단위 기대 수익률
-        contribs.append((label, float(row["베타"]), float(row["R²"]), change, expected))
+            prev = float(series[-21])
+            change = float(series[-1] / prev - 1) if prev != 0 else 0.0
+        expected = float(beta_v) * change * 100  # %p 단위 기대 수익률
+        contribs.append((label, float(beta_v), float(r2_v), change, expected))
     if not contribs:
         return 0.0, [], ["매크로와 연관성이 약합니다(R² < 0.05)"], []
     total_expected = float(np.clip(sum(c[4] for c in contribs), -10, 10))
@@ -1641,8 +1730,8 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
                 mw[lab] = s.iloc[max(0, pos - 252):pos]
         rs = None
         if regime_scores is not None and not regime_scores.empty:
-            past = regime_scores.loc[regime_scores.index <= window_end]
-            rs = float(past.iloc[-1]) if len(past) else None
+            pos = regime_scores.index.searchsorted(window_end, side="right")
+            rs = float(regime_scores.iloc[pos - 1]) if pos > 0 else None
         scores = {}
         for k in names:
             f = frames[k]
@@ -3129,7 +3218,9 @@ def _fetch_daily_info(name):
 # 무효화되고 새 로직으로 다시 계산한다.
 # v2-detail: 리밸런싱·월별 상세 기록 포함 (2026-12-15 상세보기)
 # v3-pension-etf: 연금계좌용 국내상장 ETF 버킷·백테스트 추가 (2026-12-16)
-BACKTEST_CACHE_VERSION = "v3-pension-etf"
+# v4-numpy-scores: 버킷 점수 계산을 numpy로 교체해 콜드 조회 단축
+#   (산식 동일, 부동소수 경계값까지 새 계산으로 다시 계산하게 버전 상향)
+BACKTEST_CACHE_VERSION = "v4-numpy-scores"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
