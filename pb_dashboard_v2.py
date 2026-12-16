@@ -548,6 +548,36 @@ def fetch_data(name_or_ticker: str, start_date):
     시작일을 날짜로 정규화해 캐시 키가 실행마다 달라지지 않게 한다."""
     return _fetch_data_cached(name_or_ticker, normalize_start_date(start_date))
 
+def _normalize_ohlcv(df):
+    """다운로드 결과 -> Close 열이 있는 정렬된 OHLCV (실패 시 None)."""
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.loc[:, ~df.columns.duplicated()]
+    if "Close" not in df.columns:
+        df = df.rename(columns={df.columns[0]: "Close"})
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_localize(None)
+    return df.sort_index()
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _fetch_fred_macro_cached(name: str, start_date: str):
+    """FRED 시리즈(FinanceDataReader 경유) 전용 6시간 캐시.
+
+    FRED 금리·스프레드·WTI 현물가는 하루 한 번 갱신되는 일별 시리즈라
+    30분 캐시로 데일리 브리핑(1시간 캐시)이 만료될 때마다 다시 받을
+    이유가 없다. 가격 조회 구간의 느린 꼬리 중 하나였다. 원/달러
+    (USD/KRW)는 장중 변동이 있어 이 경로를 타지 않고 30분 캐시를 유지한다.
+    기준일은 화면 캡션의 asof로 표시된다."""
+    if fdr is None:
+        return None
+    try:
+        return _normalize_ohlcv(
+            fdr.DataReader(MACRO_DICT[name]["ticker"], start_date))
+    except Exception:
+        return None
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_data_cached(name_or_ticker: str, start_date: str):
     """종목명 / 티커 / 매크로 이름 -> OHLCV DataFrame (실패 시 None).
@@ -560,6 +590,12 @@ def _fetch_data_cached(name_or_ticker: str, start_date: str):
     빈 결과였다. MACRO_DICT 키는 종목명이 아니므로 먼저 처리한다.
     티커에 공백이 있으면 야후 다운로드를 아예 건너뛴다(공백 포함 티커는
     존재하지 않으며, 쪼개지면 엉뚱한 종목을 가져올 수 있다)."""
+    # FRED 일별 시리즈는 6시간 캐시 경로로 보낸다 (위 함수 주석 참고).
+    if name_or_ticker in MACRO_DICT:
+        _info = MACRO_DICT[name_or_ticker]
+        if _info["source"] == "fdr" \
+                and str(_info["ticker"]).startswith("FRED:"):
+            return _fetch_fred_macro_cached(name_or_ticker, start_date)
     try:
         df = None
         if name_or_ticker in MACRO_DICT:
@@ -602,16 +638,7 @@ def _fetch_data_cached(name_or_ticker: str, start_date: str):
                 if " " in tk:
                     return None
                 df = yf.download(tk, start=start_date, progress=False, auto_adjust=False)
-        if df is None or df.empty:
-            return None
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df = df.loc[:, ~df.columns.duplicated()]
-        if "Close" not in df.columns:
-            df = df.rename(columns={df.columns[0]: "Close"})
-        if getattr(df.index, "tz", None) is not None:
-            df.index = df.index.tz_localize(None)
-        return df.sort_index()
+        return _normalize_ohlcv(df)
     except Exception:
         return None
 
@@ -3242,24 +3269,28 @@ def etf_concentration_note(picks_df) -> str:
     return ""
 
 # 오늘의 추천·버킷 점수가 실제로 쓰는 구간: 최근 120거래일(버킷 윈도우)과
-# 최근 120일(추천·수급). 240일이면 휴장일을 감안해도 120거래일이 들어가고,
-# 매크로 민감도도 이 윈도우와 겹치는 구간만 쓰므로 결과가 같다.
+# 최근 120일(추천·수급). 200일이면 휴장일을 감안해도 120거래일이 들어가고
+# (200일 = 약 143주중일 - 공휴일), 매크로 민감도도 이 윈도우와 겹치는
+# 구간만 쓰므로 결과가 같다. 레짐 점수는 팩터별 최근 252개 관측치의
+# z-score만 쓰므로 450일(약 300거래일)이면 730일과 같은 점수가 나온다.
+# 기간을 줄인 만큼 콜드 가격 조회에서 받는 행 수가 줄어든다.
 # 3년치가 필요한 건 버킷 백테스트뿐인데, 그건 최대 6시간 캐시
 # (_cached_bucket_backtest)가 자체 조회한다. 예전처럼 프리페치에서
 # 유니버스 30종목+버킷 매크로+벤치마크를 전부 3년치로 받으면, 백테스트
 # 캐시가 살아 있는 대부분의 데일리 재조회에서도 쓰지 않는 2년치를
 # 매번 다시 받는 셈이라 가격·info 구간(콜드 약 18초)이 길어졌다.
-DAILY_PREFETCH_DAYS = 240
+DAILY_PREFETCH_DAYS = 200
+DAILY_REGIME_DAYS = 450
 
 def daily_prefetch_plan():
     """데일리 조회 계획: 이름 -> 필요한 최대 기간(일).
 
-    예전에는 지수(30일)·레짐(730일)·유니버스(3년)·버킷 매크로(3년)·
+    예전에는 지수(30일)·레짐(730일, 지금은 450일)·유니버스(3년)·버킷 매크로(3년)·
     벤치마크(3년)를 단계마다 따로 병렬 조회해, 단계가 끝날 때까지
     다음 단계가 기다렸고 같은 자산(VIX·DXY·10년물 등)을 기간만 바꿔
     두 번씩 받았다. 이름별로 가장 긴 기간 한 번만 받아 각 단계에서
     잘라 쓰면 중복 다운로드가 사라지고 전부 한 번에 병렬 조회된다.
-    유니버스·버킷 매크로는 오늘 점수에 필요한 만큼(240일)만 받고,
+    유니버스·버킷 매크로는 오늘 점수에 필요한 만큼(200일)만 받고,
     3년 백테스트 데이터는 6시간 캐시 함수가 따로 받는다."""
     plan = {}
     def _need(name, days):
@@ -3269,8 +3300,8 @@ def daily_prefetch_plan():
         _need(name, 30)
     for _, macro_key, _, _ in REGIME_FACTORS:
         if macro_key != "구리/금":
-            _need(macro_key, 730)
-    _need("구리 선물 (Copper)", 730)
+            _need(macro_key, DAILY_REGIME_DAYS)
+    _need("구리 선물 (Copper)", DAILY_REGIME_DAYS)
     for name in DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR:
         _need(name, DAILY_PREFETCH_DAYS)
     for macro_key in DAILY_BUCKET_MACRO.values():
@@ -3408,7 +3439,7 @@ def _fetch_daily_info(name):
 #   (값은 동일해야 하며, 새 경로로 다시 계산하게 버전 상향)
 # v7-daily-info-naver: 데일리 info 한국 종목 네이버 폴백 + 가격/info
 #   소요시간 분리·커버리지 캡션 (옛 브리핑 캐시의 빈칸 표를 무효화)
-BACKTEST_CACHE_VERSION = "v7-daily-info-naver"
+BACKTEST_CACHE_VERSION = "v8-prefetch-slim-fred-cache"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3517,7 +3548,7 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
 def _cached_bucket_backtest(bucket_name, day_key):
     """주식 버킷 백테스트 1개, 최대 6시간 캐시 (키에 날짜 포함).
     벤치마크는 S&P500 50% + KOSPI 50%. 캐시가 살아 있는 동안은 이
-    함수가 실행되지 않아 데일리 프리페치는 240일치만 받으면 된다."""
+    함수가 실행되지 않아 데일리 프리페치는 200일치만 받으면 된다."""
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
     bt = _run_bucket_backtest(bucket_name, universe,
                               {n: n for n in universe}, ["^GSPC", "^KS11"])
@@ -3625,14 +3656,14 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             out["index_asof"] = frame_asof_label(idx_df)
     except Exception:
         out["failed"].append("지수 조회 실패")
-    # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (730일, 프리페치 재사용)
+    # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (450일, 프리페치 재사용)
     try:
         fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 선물 (Copper)"]
         series_by_key = {}
         for mk in fetch_keys:
             d = fetched.get(mk)
             if d is not None and not d.empty:
-                series_by_key[mk] = _slice_days(d["Close"], 730)
+                series_by_key[mk] = _slice_days(d["Close"], DAILY_REGIME_DAYS)
         factor_series = {}
         for label, macro_key, sign, weight in REGIME_FACTORS:
             if macro_key == "구리/금":
@@ -3659,7 +3690,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         out["failed"].append("레짐 계산 실패")
     _timings["index_regime"] = round(time.time() - _t_stage, 1)
     _t_stage = time.time()
-    # 3) 추천 종목: 프리페치한 가격(240일, 최근 120일 슬라이스) + 수급 + info
+    # 3) 추천 종목: 프리페치한 가격(200일, 최근 120일 슬라이스) + 수급 + info
     ohlcv_win = {}
     try:
         start120 = pd.Timestamp.now() - pd.Timedelta(days=120)
@@ -3752,7 +3783,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     _timings["picks"] = round(time.time() - _t_stage, 1)
     _t_stage = time.time()
     # 5) 추천 버킷 + 백테스트: 오늘의 버킷별 상위 종목과, 같은 규칙의
-    #    과거 월간 리밸런싱 시뮬레이션. 오늘 점수는 프리페치한 240일치로,
+    #    과거 월간 리밸런싱 시뮬레이션. 오늘 점수는 프리페치한 200일치로,
     #    3년 백테스트는 최대 6시간 캐시 함수가 자체 조회해 계산한다.
     out["buckets"] = {}
     try:
@@ -3760,7 +3791,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         flow_by = locals().get("flow_by", {})
         info_by = locals().get("info_by", {})
         prices = locals().get("prices", pd.DataFrame())
-        # ohlcv_win은 추천 단계에서 이미 받아 둔 240일치를 재사용한다(중복 조회 제거).
+        # ohlcv_win은 추천 단계에서 이미 받아 둔 200일치를 재사용한다(중복 조회 제거).
         ohlcv_win = locals().get("ohlcv_win", {})
         macro_today = {}
         for lab, mk in DAILY_BUCKET_MACRO.items():
@@ -6167,7 +6198,8 @@ with tab9:
                                  f"(Fwd PER {c['fwd_per']}·ROE {c['roe']}"
                                  + (f"·네이버 보완 {c['naver']}" if c["naver"] else "")
                                  + ") · ") if c else "")(brief.get("info_coverage"))
-                   + "밸류에이션 info는 최대 6시간 캐시(한국 종목 결측은 네이버 금융 보완) · "
+                   + "밸류에이션 info와 FRED 금리·스프레드·WTI 현물가는 최대 6시간 캐시"
+                   + "(한국 종목 info 결측은 네이버 금융 보완) · "
                    + "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         # 1) 오늘 시장 한눈에
         st.markdown("#### 오늘 시장 한눈에")
