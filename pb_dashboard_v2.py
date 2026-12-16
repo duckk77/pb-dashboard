@@ -3304,13 +3304,61 @@ def _close_frame_from(fetched, names, days=None, now=None):
     return out.sort_index() if not out.empty else out
 
 def format_section_timings(timings: dict) -> str:
-    """데일리 구간별 소요시간 dict -> 캡션 한 줄. 없는 구간은 생략."""
-    labels = [("prefetch", "가격·info 조회"), ("index_regime", "지수·레짐"),
-              ("picks", "추천 계산"), ("buckets", "버킷·백테스트"),
+    """데일리 구간별 소요시간 dict -> 캡션 한 줄. 없는 구간은 생략.
+
+    가격과 info는 같은 풀에서 병렬로 받으므로 각 값은 '그 종류의
+    마지막 작업이 끝난 시점'(시작 기준 경과초)이다. 둘의 합이 아니라
+    큰 쪽이 프리페치 전체 시간과 같다. price/info가 있으면 옛
+    prefetch 합계는 중복이라 표시하지 않는다."""
+    timings = timings or {}
+    labels = [("price", "가격 조회"), ("info", "info 조회"),
+              ("index_regime", "지수·레짐"), ("picks", "추천 계산"),
+              ("buckets", "버킷·백테스트"),
               ("etf", "연금 ETF 버킷·백테스트")]
+    if not any(isinstance(timings.get(k), (int, float))
+               for k in ("price", "info")):
+        labels.insert(0, ("prefetch", "가격·info 조회"))
     parts = [f"{lab} {timings[key]:.0f}초" for key, lab in labels
-             if isinstance((timings or {}).get(key), (int, float))]
+             if isinstance(timings.get(key), (int, float))]
     return " · ".join(parts)
+
+def merge_daily_info_row(yahoo_row, naver_row):
+    """데일리 추천용 info 행(screener 형식)의 결측을 네이버 밸류에이션
+    행으로 채운다. Yahoo가 Fwd PER·ROE를 비워 추천 표가 빈칸이 되던
+    한국 종목용. 채운 값이 있으면 출처에 '+네이버 금융'을 붙인다."""
+    if naver_row is None:
+        return yahoo_row
+    row = dict(yahoo_row) if yahoo_row else {
+        "종목명": naver_row.get("종목명"), "데이터 출처": ""}
+    mapping = [("forwardPE", "Fwd PER"), ("returnOnEquity", "ROE(%)"),
+               ("dividendYield", "배당수익률(%)"),
+               ("priceToBook", "PBR"),
+               ("priceToSalesTrailing12Months", "PSR"),
+               ("revenueGrowth", "매출성장률(%)")]
+    filled = False
+    for dst, src in mapping:
+        cur, val = row.get(dst), naver_row.get(src)
+        if (cur is None or (isinstance(cur, float) and np.isnan(cur))) \
+                and isinstance(val, (int, float)) and not np.isnan(val):
+            row[dst] = float(val)
+            filled = True
+    if filled and "네이버" not in str(row.get("데이터 출처", "")):
+        row["데이터 출처"] = f"{row.get('데이터 출처', '')}+네이버 금융".lstrip("+")
+    return row if row.get("데이터 출처") else None
+
+def daily_info_coverage(info_by: dict, names) -> dict:
+    """info 조회 커버리지: 성공/Fwd PER/ROE/네이버 보완 종목 수.
+    추천 표 빈칸이 조회 실패인지 원래 결측인지 캡션으로 구분하기 위함."""
+    rows = [(info_by or {}).get(n) for n in names]
+    def _has(row, key):
+        v = (row or {}).get(key)
+        return isinstance(v, (int, float)) and not np.isnan(v)
+    return {"total": len(names),
+            "ok": sum(1 for r in rows if r),
+            "fwd_per": sum(1 for r in rows if _has(r, "forwardPE")),
+            "roe": sum(1 for r in rows if _has(r, "returnOnEquity")),
+            "naver": sum(1 for r in rows
+                         if r and "네이버" in str(r.get("데이터 출처", "")))}
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _fetch_daily_info(name):
@@ -3318,11 +3366,34 @@ def _fetch_daily_info(name):
     프리페치 풀에서 가격과 동시에 돌린다. Fwd PER·ROE·배당은
     천천히 변하므로 6시간 캐시해 데일리 재조회 때 info 30개를
     다시 받지 않는다(화면 캡션에 캐시 기준 명시)."""
+    row = None
     try:
         info = yf.Ticker(get_yf_ticker(name)).info or {}
-        return screener_row_from_info(name, info)
+        row = screener_row_from_info(name, info)
     except Exception:
-        return None
+        row = None
+    # 한국 종목은 Yahoo info에 Fwd PER·ROE가 비는 경우가 있어
+    # (추천 표 빈칸) 네이버 금융으로 결측만 채운다. 시총 환산이
+    # 필요 없어 환율 조회 없이 integration(+필요 시 연간 재무)만 본다.
+    def _missing(r, key):
+        v = (r or {}).get(key)
+        return not (isinstance(v, (int, float)) and not np.isnan(v))
+    code = kr_stock_code(name)
+    if code and (_missing(row, "forwardPE") or _missing(row, "returnOnEquity")):
+        try:
+            integration = _naver_get_json(
+                f"https://m.stock.naver.com/api/stock/{code}/integration")
+            naver_row = valuation_row_from_naver(name, integration, None)
+            if _missing(merge_daily_info_row(row, naver_row), "returnOnEquity"):
+                finance = _naver_get_json(
+                    f"https://m.stock.naver.com/api/stock/{code}/finance/annual")
+                if finance is not None:
+                    naver_row = valuation_row_from_naver(
+                        name, integration, finance)
+            row = merge_daily_info_row(row, naver_row)
+        except Exception:
+            pass  # 네이버도 실패하면 Yahoo 행(결측 포함) 그대로
+    return row
 
 # 백테스트 계산 로직·반환 구조가 바뀌면 이 버전을 올린다. 캐시 키에
 # 포함돼 있어, 올리는 즉시 기존 6시간 캐시(데일리 브리핑 1시간 캐시 포함)가
@@ -3335,7 +3406,9 @@ def _fetch_daily_info(name):
 #   공유 (값은 동일, 새 조회 경로로 다시 계산하게 버전 상향)
 # v6-bulk-download: 야후 다중 티커 일괄 다운로드로 조회 경로 교체
 #   (값은 동일해야 하며, 새 경로로 다시 계산하게 버전 상향)
-BACKTEST_CACHE_VERSION = "v6-bulk-download"
+# v7-daily-info-naver: 데일리 info 한국 종목 네이버 폴백 + 가격/info
+#   소요시간 분리·커버리지 캡션 (옛 브리핑 캐시의 빈칸 표를 무효화)
+BACKTEST_CACHE_VERSION = "v7-daily-info-naver"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3527,6 +3600,8 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                     _res = fut.result()
                 except Exception:
                     _res = None
+                # 종류별 마지막 완료 시점 기록(병렬이라 합산 아님)
+                _timings[_kind] = round(time.time() - _t0, 1)
                 if _kind == "price":
                     if isinstance(_res, dict):
                         fetched.update(_res)
@@ -3535,6 +3610,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     except Exception:
         pass  # 개별 실패는 아래 단계에서 failed로 드러난다
     _timings["prefetch"] = round(time.time() - _t0, 1)
+    out["info_coverage"] = daily_info_coverage(info_prefetch, universe)
     _t_stage = time.time()
     # 1) 지수 한눈에 (최근 30일) — ffill 없는 종가표로 전일 대비를 정확히 계산
     try:
@@ -6087,7 +6163,11 @@ with tab9:
         st.caption(f"조회 시각 {brief['fetched_at']} KST · 지수 {brief.get('index_asof', '기준일 미상')} · "
                    + (f"조회 소요 {_elapsed:.0f}초(1시간 캐시) · " if _elapsed else "")
                    + (f"구간별: {_timing_txt} · " if _timing_txt else "")
-                   + "밸류에이션 info는 최대 6시간 캐시 · "
+                   + (lambda c: (f"info 성공 {c['ok']}/{c['total']}"
+                                 f"(Fwd PER {c['fwd_per']}·ROE {c['roe']}"
+                                 + (f"·네이버 보완 {c['naver']}" if c["naver"] else "")
+                                 + ") · ") if c else "")(brief.get("info_coverage"))
+                   + "밸류에이션 info는 최대 6시간 캐시(한국 종목 결측은 네이버 금융 보완) · "
                    + "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         # 1) 오늘 시장 한눈에
         st.markdown("#### 오늘 시장 한눈에")
