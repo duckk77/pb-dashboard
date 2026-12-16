@@ -641,6 +641,116 @@ def fetch_multi(names, start_date):
             out = s.to_frame() if out.empty else out.join(s, how="outer")
     return out.ffill().dropna(how="all") if not out.empty else out
 
+def yahoo_ticker_for_name(name_or_ticker: str):
+    """이름 -> 야후 티커. FDR(FRED 등) 매크로나 티커로 못 바꾸는
+    한글명은 None을 돌려줘 개별 fetch_data 경로로 보낸다."""
+    if name_or_ticker in MACRO_DICT:
+        info = MACRO_DICT[name_or_ticker]
+        return info["ticker"] if info["source"] == "yf" else None
+    tk = get_yf_ticker(name_or_ticker)
+    if " " in tk or needs_krx_lookup(tk):
+        return None
+    return tk
+
+def split_bulk_yahoo_frame(df, tickers):
+    """yf.download 다중 티커 결과 -> {티커: OHLCV}.
+
+    group_by="ticker"면 열이 (티커, 항목), 기본값이면 (항목, 티커)
+    순서라 양쪽을 모두 받아들인다. 일괄 프레임은 거래일 달력이 다른
+    시장을 한 인덱스에 합치므로, 종목마다 종가가 없는 행(타 시장
+    거래일·휴장일)을 버려야 개별 조회와 같은 시리즈가 된다."""
+    out = {}
+    if df is None or (hasattr(df, "empty") and df.empty):
+        return out
+    for tk in tickers:
+        sub = None
+        if isinstance(df.columns, pd.MultiIndex):
+            if tk in df.columns.get_level_values(0):
+                sub = df[tk]
+            elif tk in df.columns.get_level_values(1):
+                sub = df.xs(tk, axis=1, level=1)
+        elif len(tickers) == 1:
+            sub = df
+        if sub is None or sub.empty:
+            continue
+        sub = sub.loc[:, ~sub.columns.duplicated()]
+        if "Close" not in sub.columns:
+            continue
+        sub = sub.dropna(subset=["Close"])
+        if sub.empty:
+            continue
+        if getattr(sub.index, "tz", None) is not None:
+            sub.index = sub.index.tz_localize(None)
+        out[tk] = sub.sort_index()
+    return out
+
+def fetch_many(names, start_date):
+    """같은 시작일의 여러 이름을 한 번에 조회 -> {이름: OHLCV}.
+
+    야후 티커는 yf.download 다중 티커 일괄 조회(25개씩)로 받는다.
+    종목마다 따로 받으면 요청마다 인증·연결 비용이 붙어 콜드 조회에서
+    주식 버킷 구간 26초·가격 프리페치 19초가 조회 대기로 채워졌다.
+    FDR 매크로와 일괄 조회에서 빠진 종목은 기존 fetch_data 개별
+    경로로 폴백해 한국 종목 FDR 폴백 등 기존 동작을 유지한다."""
+    names = list(dict.fromkeys(names))
+    if not names:
+        return {}
+    start = normalize_start_date(start_date)
+    ticker_by_name = {n: yahoo_ticker_for_name(n) for n in names}
+    bulk_tickers = list(dict.fromkeys(
+        t for t in ticker_by_name.values() if t))
+    fetched = {}
+
+    def _bulk(chunk):
+        if yf is None:
+            return {}
+        try:
+            df = yf.download(chunk, start=start, progress=False,
+                             auto_adjust=False, group_by="ticker",
+                             threads=True)
+        except Exception:
+            return {}
+        return split_bulk_yahoo_frame(df, chunk)
+
+    chunks = [bulk_tickers[i:i + 25]
+              for i in range(0, len(bulk_tickers), 25)]
+    individual = [n for n in names if not ticker_by_name[n]]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        chunk_futs = [ex.submit(_bulk, c) for c in chunks]
+        ind_futs = {ex.submit(fetch_data, n, start): n for n in individual}
+        by_ticker = {}
+        for fut in chunk_futs:
+            try:
+                by_ticker.update(fut.result() or {})
+            except Exception:
+                pass
+        for fut in as_completed(ind_futs):
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            if res is not None and not res.empty and "Close" in res.columns:
+                fetched[ind_futs[fut]] = res
+    for n in names:
+        tk = ticker_by_name[n]
+        if tk and tk in by_ticker:
+            fetched[n] = by_ticker[tk]
+    # 일괄 조회에서 빠진 야후 종목만 개별 경로로 한 번 더 시도한다.
+    missing = [n for n in names
+               if n not in fetched and ticker_by_name[n]]
+    if missing:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(fetch_data, n, start): n for n in missing}
+            for fut in as_completed(futs):
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = None
+                if res is not None and not res.empty \
+                        and "Close" in res.columns:
+                    fetched[futs[fut]] = res
+    return fetched
+
 def resample_ohlcv(df: pd.DataFrame, freq: str) -> pd.DataFrame:
     if freq == "D" or df is None or df.empty:
         return df
@@ -3223,7 +3333,9 @@ def _fetch_daily_info(name):
 #   (산식 동일, 부동소수 경계값까지 새 계산으로 다시 계산하게 버전 상향)
 # v5-shared-dataset: 3개 버킷이 백테스트 3년치 데이터셋을 한 번만 받아
 #   공유 (값은 동일, 새 조회 경로로 다시 계산하게 버전 상향)
-BACKTEST_CACHE_VERSION = "v5-shared-dataset"
+# v6-bulk-download: 야후 다중 티커 일괄 다운로드로 조회 경로 교체
+#   (값은 동일해야 하며, 새 경로로 다시 계산하게 버전 상향)
+BACKTEST_CACHE_VERSION = "v6-bulk-download"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3265,16 +3377,8 @@ def _shared_backtest_dataset(names, start):
         hit = _BACKTEST_DATASET_MEMO.get(key)
         if hit is not None and time.time() - hit[0] < 1800:
             return hit[1]
-        fetched = {}
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            futs = {ex.submit(fetch_data, n, start): n for n in names}
-            for fut in as_completed(futs):
-                try:
-                    res = fut.result()
-                except Exception:
-                    res = None
-                if res is not None and not res.empty and "Close" in res.columns:
-                    fetched[futs[fut]] = res
+        # 야후 종목은 일괄 다운로드, FDR 매크로는 개별 조회 (fetch_many).
+        fetched = fetch_many(names, start)
         if fetched:
             now_ts = time.time()
             for old_key in [k for k, v in _BACKTEST_DATASET_MEMO.items()
@@ -3405,11 +3509,16 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     fetched, info_prefetch = {}, {}
     try:
         _now = pd.Timestamp.now()
+        # 가격은 기간별로 묶어 야후 일괄 다운로드(fetch_many)로 받고,
+        # 종목 info는 같은 풀에서 동시에 받는다.
+        _by_days = {}
+        for _name, _days in daily_prefetch_plan().items():
+            _by_days.setdefault(_days, []).append(_name)
         with ThreadPoolExecutor(max_workers=16) as ex:
             futs = {}
-            for _name, _days in daily_prefetch_plan().items():
-                futs[ex.submit(fetch_data, _name,
-                               _now - pd.Timedelta(days=_days))] = ("price", _name)
+            for _days, _names in _by_days.items():
+                futs[ex.submit(fetch_many, _names,
+                               _now - pd.Timedelta(days=_days))] = ("price", None)
             for _name in universe:
                 futs[ex.submit(_fetch_daily_info, _name)] = ("info", _name)
             for fut in as_completed(futs):
@@ -3419,8 +3528,8 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                 except Exception:
                     _res = None
                 if _kind == "price":
-                    if _res is not None and not _res.empty and "Close" in _res.columns:
-                        fetched[_name] = _res
+                    if isinstance(_res, dict):
+                        fetched.update(_res)
                 else:
                     info_prefetch[_name] = _res
     except Exception:
@@ -3655,18 +3764,11 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     try:
         _etf_names = pension_etf_names()
         _etf_start = pd.Timestamp.now() - pd.Timedelta(days=DAILY_PREFETCH_DAYS)
-        _etf_ohlcv = {}
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            _futs = {ex.submit(fetch_data, pension_etf_meta(n)["티커"],
-                               _etf_start): n for n in _etf_names}
-            for _fut in as_completed(_futs):
-                try:
-                    _res = _fut.result()
-                except Exception:
-                    _res = None
-                if _res is not None and not _res.empty \
-                        and "Close" in _res.columns:
-                    _etf_ohlcv[_futs[_fut]] = _res
+        _etf_by_ticker = fetch_many(
+            [pension_etf_meta(n)["티커"] for n in _etf_names], _etf_start)
+        _etf_ohlcv = {n: _etf_by_ticker[pension_etf_meta(n)["티커"]]
+                      for n in _etf_names
+                      if pension_etf_meta(n)["티커"] in _etf_by_ticker}
         out["etf_failed"] = [n for n in _etf_names if n not in _etf_ohlcv]
         if _etf_ohlcv:
             out["etf_asof"] = frame_asof_label(_close_frame_from(
