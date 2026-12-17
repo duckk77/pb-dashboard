@@ -853,12 +853,23 @@ def split_bulk_yahoo_frame(df, tickers):
         out[tk] = sub.sort_index()
     return out
 
+# 야후 일괄 조회 동시성 제한 (2026-12-17 v12 실험).
+# v11에서 백테스트를 프리페치와 겹치자 총 콜드 시간은 52초로 같았고
+# 가격 구간만 7초->33초로 느려졌다 — 동시 요청 포화가 확인됐다.
+# 청크를 25->50으로 키우고, fetch_many가 몇 개 겹쳐 돌든 야후 일괄
+# 다운로드 자체는 전역 세마포어로 최대 3개까지만 동시에 실행한다.
+# 산식·값은 그대로고 조회 순서·동시성만 바뀐다.
+YAHOO_BULK_CHUNK_SIZE = 50
+YAHOO_BULK_MAX_CONCURRENT = 3
+_YAHOO_BULK_SEMAPHORE = threading.BoundedSemaphore(YAHOO_BULK_MAX_CONCURRENT)
+
 def fetch_many(names, start_date):
     """같은 시작일의 여러 이름을 한 번에 조회 -> {이름: OHLCV}.
 
-    야후 티커는 yf.download 다중 티커 일괄 조회(25개씩)로 받는다.
-    종목마다 따로 받으면 요청마다 인증·연결 비용이 붙어 콜드 조회에서
-    주식 버킷 구간 26초·가격 프리페치 19초가 조회 대기로 채워졌다.
+    야후 티커는 yf.download 다중 티커 일괄 조회(50개씩, 전역 동시
+    최대 3개)로 받는다. 종목마다 따로 받으면 요청마다 인증·연결
+    비용이 붙고, 반대로 동시 일괄 호출이 너무 많으면 야후 응답이
+    포화돼 가격 구간이 7초에서 33초로 느려진 사례가 있었다(v11).
     FDR 매크로와 일괄 조회에서 빠진 종목은 기존 fetch_data 개별
     경로로 폴백해 한국 종목 FDR 폴백 등 기존 동작을 유지한다."""
     names = list(dict.fromkeys(names))
@@ -874,17 +885,18 @@ def fetch_many(names, start_date):
         if yf is None:
             return {}
         try:
-            df = yf.download(chunk, start=start, progress=False,
-                             auto_adjust=False, group_by="ticker",
-                             threads=True)
+            with _YAHOO_BULK_SEMAPHORE:
+                df = yf.download(chunk, start=start, progress=False,
+                                 auto_adjust=False, group_by="ticker",
+                                 threads=True)
         except Exception:
             return {}
         return split_bulk_yahoo_frame(df, chunk)
 
-    chunks = [bulk_tickers[i:i + 25]
-              for i in range(0, len(bulk_tickers), 25)]
+    chunks = [bulk_tickers[i:i + YAHOO_BULK_CHUNK_SIZE]
+              for i in range(0, len(bulk_tickers), YAHOO_BULK_CHUNK_SIZE)]
     individual = [n for n in names if not ticker_by_name[n]]
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=4) as ex:
         chunk_futs = [ex.submit(_bulk, c) for c in chunks]
         ind_futs = {ex.submit(fetch_data, n, start): n for n in individual}
         by_ticker = {}
@@ -908,7 +920,7 @@ def fetch_many(names, start_date):
     missing = [n for n in names
                if n not in fetched and ticker_by_name[n]]
     if missing:
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        with ThreadPoolExecutor(max_workers=4) as ex:
             futs = {ex.submit(fetch_data, n, start): n for n in missing}
             for fut in as_completed(futs):
                 try:
@@ -3741,13 +3753,17 @@ def _fetch_daily_info(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v12-yahoo-throttle: 야후 일괄 청크 25->50, 일괄 동시 호출 전역
+#   최대 3개(세마포어), 프리페치 워커 16->4·info 워커 16->8.
+#   v11에서 병렬을 늘리자 가격 구간이 7초->33초로 포화된 데 대한
+#   동시성 축소 실험. 산식·값 동일, 콜드 시간 실측으로 판단한다.
 # v11-early-backtest-overlap: 주식·연금 ETF 백테스트를 브리핑 맨 처음에
 #   제출해 프리페치·추천 계산과 겹치고, 데이터셋 잠금을 키별로 나눠
 #   주식/ETF 데이터셋을 병렬 조회, 연금 ETF 오늘 가격도 프리페치에 포함
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v11-early-backtest-overlap"
+BACKTEST_CACHE_VERSION = "v12-yahoo-throttle"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3947,7 +3963,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         _by_days = {}
         for _name, _days in daily_prefetch_plan().items():
             _by_days.setdefault(_days, []).append(_name)
-        with ThreadPoolExecutor(max_workers=16) as ex:
+        with ThreadPoolExecutor(max_workers=4) as ex:
             futs = [ex.submit(fetch_many, _names,
                               _now - pd.Timedelta(days=_days))
                     for _days, _names in _by_days.items()]
@@ -4076,7 +4092,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         _shortlist = daily_info_shortlist(_prelim_rows, _flow_rows)
         _t_info = time.time()
         if _shortlist:
-            with ThreadPoolExecutor(max_workers=16) as ex:
+            with ThreadPoolExecutor(max_workers=8) as ex:
                 _ifuts = {ex.submit(_fetch_daily_info, n): n
                           for n in _shortlist}
                 for _fut in as_completed(_ifuts):
@@ -6553,6 +6569,8 @@ with tab9:
                                  f"(Fwd PER {c['fwd_per']}·ROE {c['roe']}"
                                  + (f"·네이버 보완 {c['naver']}" if c["naver"] else "")
                                  + ") · ") if c else "")(brief.get("info_coverage"))
+                   + f"야후 일괄 조회 청크 {YAHOO_BULK_CHUNK_SIZE}개·동시 최대 "
+                   + f"{YAHOO_BULK_MAX_CONCURRENT}개 제한 · "
                    + "밸류에이션 info와 FRED 금리·스프레드·WTI 현물가는 최대 6시간 캐시"
                    + "(한국 종목 info 결측은 네이버 금융 보완) · "
                    + "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
