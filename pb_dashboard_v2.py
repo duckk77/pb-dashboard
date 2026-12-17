@@ -3586,14 +3586,42 @@ def format_section_timings(timings: dict) -> str:
     timings = timings or {}
     labels = [("price", "가격 조회"), ("info", "info 조회"),
               ("index_regime", "지수·레짐"), ("picks", "추천 계산"),
-              ("buckets", "버킷·백테스트"),
+              ("bucket_today", "버킷 오늘 점수"),
+              ("bucket_backtest", "버킷 백테스트(3년 조회 포함, 오늘 점수와 병렬)"),
               ("etf", "연금 ETF 버킷·백테스트")]
+    if not any(isinstance(timings.get(k), (int, float))
+               for k in ("bucket_today", "bucket_backtest")):
+        labels.insert(4, ("buckets", "버킷·백테스트"))
     if not any(isinstance(timings.get(k), (int, float))
                for k in ("price", "info")):
         labels.insert(0, ("prefetch", "가격·info 조회"))
     parts = [f"{lab} {timings[key]:.0f}초" for key, lab in labels
              if isinstance(timings.get(key), (int, float))]
     return " · ".join(parts)
+
+def daily_picks_display_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """추천 표 표시용 문자열 프레임. 결측(None/NaN)은 "—"로 바꾼다.
+
+    Streamlit st.dataframe은 숫자 열의 NaN을 "None" 문자열로 보여준
+    사례가 있어(MCD ROE 결측, 2026-12-17 라이브), 밸류에이션 표와
+    같은 방식으로 표시 단계에서만 문자열화한다. 원본 숫자 프레임은
+    그대로라 점수·CSV·챗봇에는 영향이 없다."""
+    if df is None or df.empty:
+        return df
+    digits = {"데일리 점수": 1, "1개월(%)": 1, "3개월(%)": 1, "MFI": 0,
+              "CMF": 2, "RVOL": 1, "Fwd PER": 1, "ROE(%)": 0}
+    out = df.copy()
+    for col, d in digits.items():
+        if col not in out.columns:
+            continue
+        def _fmt(v, d=d):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return "—"
+            return "—" if np.isnan(f) else f"{f:.{d}f}"
+        out[col] = out[col].map(_fmt)
+    return out
 
 def merge_daily_info_row(yahoo_row, naver_row):
     """데일리 추천용 info 행(screener 형식)의 결측을 네이버 밸류에이션
@@ -3707,10 +3735,12 @@ def _fetch_daily_info(name):
 # v7-daily-info-naver: 데일리 info 한국 종목 네이버 폴백 + 가격/info
 #   소요시간 분리·커버리지 캡션 (옛 브리핑 캐시의 빈칸 표를 무효화)
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
+# v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
+#   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v9-top100-universe"
+BACKTEST_CACHE_VERSION = "v10-picks-display-overlap"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -4092,6 +4122,17 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             d = fetched.get(mk)
             if d is not None and not d.empty and "Close" in d.columns:
                 macro_today[lab] = pd.Series(d["Close"]).dropna()
+        # 백테스트(3년 데이터셋 조회가 대부분)를 먼저 백그라운드로
+        # 시작해 오늘 점수 계산과 겹친다. 예전에는 오늘 점수를 다
+        # 계산한 뒤에야 백테스트 조회를 시작해 구간이 직렬로 쌓였다
+        # (2026-12-17 라이브 콜드: 버킷·백테스트 48초/총 65초).
+        _bt_day = str(kst_today())
+        _bt_ex = ThreadPoolExecutor(max_workers=3)
+        _bt_futs = {_bt_ex.submit(_cached_bucket_backtest, _bn,
+                                  backtest_cache_key(_bn, _bt_day)): _bn
+                    for _bn in ("기술적", "시황", "매크로")}
+        _t_bt_submit = time.time()
+        _t_today = time.time()
         # 오늘의 버킷별 점수 (최근 120일 윈도우)
         for bucket_name, rule in [
                 ("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
@@ -4133,25 +4174,25 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                 daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "한국", 3),
             ], ignore_index=True) if not bdf.empty else pd.DataFrame()
             out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": None}
-        # 백테스트 3개는 서로 독립이라 병렬로 돌린다. 결과는 최대 6시간
-        # 캐시(날짜 키 포함)라 브리핑 1시간 캐시가 만료돼도 대부분 재계산
-        # 없이 돌아온다 — 데일리 재조회에서 가장 길던 구간(약 12초) 제거.
-        _bt_names = [b for b, v in out["buckets"].items() if not v["picks"].empty]
-        if _bt_names:
-            _bt_day = str(kst_today())
-            with ThreadPoolExecutor(max_workers=3) as ex:
-                _futs = {ex.submit(_cached_bucket_backtest, b,
-                                   backtest_cache_key(b, _bt_day)): b
-                         for b in _bt_names}
-                for _fut in as_completed(_futs):
-                    _b = _futs[_fut]
-                    try:
-                        _bt = _fut.result()
-                    except Exception:
-                        _bt = None
-                    if _bt is None:
-                        out["failed"].append(f"{_b} 버킷 백테스트 데이터 부족")
-                    out["buckets"][_b]["backtest"] = _bt
+        _timings["bucket_today"] = round(time.time() - _t_today, 1)
+        # 백테스트 결과 수거. 결과는 최대 6시간 캐시(날짜 키 포함)라
+        # 브리핑 1시간 캐시가 만료돼도 대부분 재계산 없이 돌아온다.
+        # 오늘 추천이 빈 버킷은 백테스트를 버린다(캐시만 데워진 셈).
+        try:
+            for _fut in as_completed(_bt_futs):
+                _b = _bt_futs[_fut]
+                try:
+                    _bt = _fut.result()
+                except Exception:
+                    _bt = None
+                if _b not in out["buckets"] or out["buckets"][_b]["picks"].empty:
+                    continue
+                if _bt is None:
+                    out["failed"].append(f"{_b} 버킷 백테스트 데이터 부족")
+                out["buckets"][_b]["backtest"] = _bt
+        finally:
+            _bt_ex.shutdown(wait=False)
+        _timings["bucket_backtest"] = round(time.time() - _t_bt_submit, 1)
     except Exception:
         out["failed"].append("추천 버킷 계산 실패")
     _timings["buckets"] = round(time.time() - _t_stage, 1)
@@ -6538,6 +6579,8 @@ with tab9:
         st.caption(f"추천 종목 가격 {brief.get('picks_asof', '기준일 미상')} · "
                    "각 종목의 근거·주의를 표 아래 목록에서도 확인하세요. 추천은 투자 자문이 아닙니다.")
         st.caption(brief.get("universe_basis") or universe_basis_caption())
+        st.caption("표의 — 표시는 결측(0 아님)입니다. 예: 자기자본이 음수인 "
+                   "종목은 ROE가 의미 없어 비워 둡니다.")
         st.caption("밸류에이션(Fwd PER·ROE)은 조회 속도를 위해 1차 점수"
                    "(모멘텀+수급+레짐) 시장별 상위 30개 후보에만 조회해 "
                    "반영합니다. 1차 순위가 낮아 제외된 종목은 밸류에이션 "
@@ -6552,7 +6595,8 @@ with tab9:
                 _cols = (["종목", "회사명"] + show_cols[1:]
                          if "회사명" in dfp.columns
                          and market.startswith("🇺🇸") else show_cols)
-                st.dataframe(dfp[_cols], width="stretch", hide_index=True)
+                st.dataframe(daily_picks_display_frame(dfp[_cols]),
+                             width="stretch", hide_index=True)
                 # 근거·주의는 표 열로만 두면 가로로 밀려 안 보였다. 목록으로 따로 표시한다.
                 for _, r in dfp.iterrows():
                     st.markdown(f"- **{r['종목']}** ({r['데일리 점수']}점): {r['근거']}"
