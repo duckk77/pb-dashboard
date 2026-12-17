@@ -329,33 +329,143 @@ resample_freq = freq_map[freq_option]
 # ============================================================
 # 1. 유니버스 / 사전
 # ============================================================
-TOP_US_100 = list(dict.fromkeys([
-    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "GOOG", "META", "TSLA", "BRK-B", "UNH",
-    "JPM", "V", "JNJ", "XOM", "MA", "AVGO", "PG", "HD", "CVX", "ABBV", "COST", "MRK",
-    "PEP", "KO", "ABT", "ADBE", "TMO", "WMT", "MCD", "BAC", "PFE", "CSCO", "CRM", "LIN",
-    "ACN", "NFLX", "AMD", "ORCL", "DHR", "INTC", "TXN", "PM", "MS", "RTX", "UNP", "AMGN",
-    "LOW", "HON", "IBM", "SPGI", "NKE", "INTU", "COP", "CAT", "GS", "NEE", "GE", "BKNG",
-    "PLD", "AXP", "ISRG", "AMT", "MDLZ", "GILD", "SYK", "TJX", "ADI", "LMT", "CVS", "DE",
-    "EL", "MU", "VRTX", "CB", "MMC", "BSX", "CI", "PANW", "REGN", "LRCX", "ADP", "SLB",
-    "FI", "ETN", "SNPS", "CDNS", "ZTS", "WM", "ITW", "SHW", "CL", "APD", "MCO", "EOG",
-    "PH", "MAR", "T", "ABNB", "GD",
-]))
-
-TOP_KR_100_NAMES = [
-    "삼성전자", "SK하이닉스", "LG에너지솔루션", "삼성바이오로직스", "현대차", "기아", "셀트리온",
-    "POSCO홀딩스", "NAVER", "카카오", "삼성SDI", "LG화학", "삼성물산", "현대모비스", "KB금융",
-    "신한지주", "카카오뱅크", "삼성생명", "하나금융지주", "LG전자", "한국전력", "메리츠금융지주",
-    "SK이노베이션", "HMM", "우리금융지주", "기업은행", "크래프톤", "삼성화재", "KT&G",
-    "HD현대중공업", "삼성전기", "두산에너빌리티", "포스코퓨처엠", "한화에어로스페이스", "고려아연",
-    "대한항공", "KT", "SK", "에코프로비엠", "에코프로", "아모레퍼시픽", "한화오션", "삼성에스디에스",
-    "현대글로비스", "S-Oil", "LG생활건강", "엔씨소프트", "한온시스템", "현대건설", "LG", "두산밥캣",
-    "금양", "한화솔루션", "현대제철", "코웨이", "강원랜드", "HPSP", "유한양행", "롯데지주", "삼성증권",
-    "카카오페이", "한국금융지주", "한미약품", "삼성중공업", "한국타이어앤테크놀로지",
-    "SK아이이테크놀로지", "SK스퀘어", "오리온", "미래에셋증권", "DB손해보험", "한진칼", "팬오션", "GS",
-    "한국가스공사", "현대백화점", "포스코인터내셔널", "넷마블", "두산", "호텔신라", "LS", "GS건설",
-    "대한유화", "HD현대", "이마트", "한국앤컴퍼니", "롯데쇼핑", "CJ제일제당", "한화", "신세계",
-    "금호석유화학", "SK바이오사이언스", "SK바이오팜", "에스원", "콘텐트리중앙", "JYP Ent.", "에스엠",
+# 추천·스크리너 공용 유니버스 스냅샷 (2026-12-17 장중 조회).
+# 국내: 네이버 금융 시총 순위에서 코스피+코스닥 통합, 보통주만
+#   (우선주·ETF·ETN·스팩 제외, 리츠·인프라 상장증권 포함) 상위 100.
+# 해외: Nasdaq screener 시총 순위에서 미국 상장 보통주·ADR만
+#   (우선주·스팩·ETF·채권성 증권·분할예탁증권 제외, 동일 회사
+#   복수 클래스는 GOOGL·BRK-B 하나만) 상위 100. ADR 포함이라
+#   SK하이닉스 ADR(SKHY)처럼 국내 종목과 겹칠 수 있다.
+# 스냅샷이라 시총 순위가 바뀌면 갱신이 필요하다(화면 캡션 명시).
+# 2026-12-17 야후 일괄 조회로 전 종목 가격 히스토리를 확인했다.
+# ANT(Anthropic)는 상장 직후라 히스토리가 짧아(18거래일) 데이터
+# 부족으로 추천·백테스트 초기 구간에서 제외될 수 있다.
+UNIVERSE_SNAPSHOT_DATE = "2026-12-17"
+US_TOP100_SNAPSHOT = [  # (티커, 회사명) 시총 내림차순
+    ("AAPL", "Apple Inc."), ("GOOGL", "Alphabet Inc."),
+    ("MSFT", "Microsoft Corporation"), ("NVDA", "NVIDIA Corporation"),
+    ("AMZN", "Amazon.com Inc."), ("SPCX", "Space Exploration Technologies Corp."),
+    ("ANT", "Anthropic PBC"), ("META", "Meta Platforms Inc."),
+    ("AVGO", "Broadcom Inc."), ("TSM", "Taiwan Semiconductor Manufacturing Company Ltd."),
+    ("TSLA", "Tesla Inc."), ("LLY", "Eli Lilly and Company"),
+    ("BRK-B", "Berkshire Hathaway Inc."), ("WMT", "Walmart Inc."),
+    ("SKHY", "SK hynix Inc."), ("MU", "Micron Technology Inc."),
+    ("JPM", "JP Morgan Chase & Co."), ("V", "Visa Inc."),
+    ("AMD", "Advanced Micro Devices Inc."), ("JNJ", "Johnson & Johnson"),
+    ("XOM", "ExxonMobil Holdings Corporation"), ("MA", "Mastercard Incorporated"),
+    ("ABBV", "AbbVie Inc."), ("ASML", "ASML Holding N.V."),
+    ("CSCO", "Cisco Systems Inc."), ("COST", "Costco Wholesale Corporation"),
+    ("PLTR", "Palantir Technologies Inc."), ("KO", "Coca-Cola Company (The)"),
+    ("PG", "Procter & Gamble Company (The)"), ("CVX", "Chevron Corporation"),
+    ("PANW", "Palo Alto Networks Inc."), ("GE", "GE Aerospace"),
+    ("MRK", "Merck & Company Inc."), ("HD", "Home Depot Inc. (The)"),
+    ("ORCL", "Oracle Corporation"), ("BAC", "Bank of America Corporation"),
+    ("UNH", "UnitedHealth Group Incorporated"), ("NVS", "Novartis AG"),
+    ("PM", "Philip Morris International Inc"), ("AZN", "AstraZeneca PLC"),
+    ("INTC", "Intel Corporation"), ("TM", "Toyota Motor Corporation"),
+    ("RTX", "RTX Corporation"), ("HSBC", "HSBC Holdings plc."),
+    ("SHEL", "Shell PLC"), ("IBM", "International Business Machines Corporation"),
+    ("AMGN", "Amgen Inc."), ("MS", "Morgan Stanley"),
+    ("RY", "Royal Bank Of Canada"), ("TMO", "Thermo Fisher Scientific Inc"),
+    ("CAT", "Caterpillar Inc."), ("ANET", "Arista Networks Inc."),
+    ("NFLX", "Netflix Inc."), ("SAP", "SAP SE"),
+    ("CRWD", "CrowdStrike Holdings Inc."), ("TXN", "Texas Instruments Incorporated"),
+    ("AMAT", "Applied Materials Inc."), ("LIN", "Linde plc"),
+    ("GS", "Goldman Sachs Group Inc. (The)"), ("DIS", "Walt Disney Company (The)"),
+    ("WFC", "Wells Fargo & Company"), ("SHOP", "Shopify Inc."),
+    ("LRCX", "Lam Research Corporation"), ("MUFG", "Mitsubishi UFJ Financial Group Inc."),
+    ("BABA", "Alibaba Group Holding Limited"), ("MCD", "McDonald's Corporation"),
+    ("VZ", "Verizon Communications Inc."), ("AXP", "American Express Company"),
+    ("GILD", "Gilead Sciences Inc."), ("PEP", "PepsiCo Inc."),
+    ("KOF", "Coca Cola Femsa S.A.B. de C.V."), ("GEV", "GE Vernova Inc."),
+    ("DELL", "Dell Technologies Inc."), ("WELL", "Welltower Inc."),
+    ("BHP", "BHP Group Limited"), ("ABT", "Abbott Laboratories"),
+    ("NVO", "Novo Nordisk A/S"), ("APH", "Amphenol Corporation"),
+    ("WMB", "Williams Companies Inc. (The)"), ("KLAC", "KLA Corporation"),
+    ("TTE", "TotalEnergies SE"), ("C", "Citigroup Inc."),
+    ("TD", "Toronto Dominion Bank (The)"), ("ARM", "Arm Holdings plc"),
+    ("UNP", "Union Pacific Corporation"), ("NEE", "NextEra Energy Inc."),
+    ("DE", "Deere & Company"), ("TMUS", "T-Mobile US Inc."),
+    ("BLK", "BlackRock Inc."), ("DHR", "Danaher Corporation"),
+    ("QCOM", "QUALCOMM Incorporated"), ("ADI", "Analog Devices Inc."),
+    ("SAN", "Banco Santander S.A."), ("SCHW", "Charles Schwab Corporation (The)"),
+    ("ACN", "Accenture plc Class A Ordinary Shares (Ireland)"), ("BUD", "Anheuser-Busch Inbev SA"),
+    ("PFE", "Pfizer Inc."), ("T", "AT&T Inc."),
+    ("TJX", "TJX Companies Inc. (The)"), ("SONY", "Sony Group Corporation"),
 ]
+KR_TOP100_SNAPSHOT = [  # (종목명, 종목코드, 시장) 시총 내림차순
+    ("삼성전자", "005930", "KOSPI"), ("SK하이닉스", "000660", "KOSPI"),
+    ("SK스퀘어", "402340", "KOSPI"), ("LG에너지솔루션", "373220", "KOSPI"),
+    ("삼성전기", "009150", "KOSPI"), ("삼성바이오로직스", "207940", "KOSPI"),
+    ("현대차", "005380", "KOSPI"), ("삼성생명", "032830", "KOSPI"),
+    ("셀트리온", "068270", "KOSPI"), ("KB금융", "105560", "KOSPI"),
+    ("삼성물산", "028260", "KOSPI"), ("SK", "034730", "KOSPI"),
+    ("신한지주", "055550", "KOSPI"), ("삼성SDI", "006400", "KOSPI"),
+    ("기아", "000270", "KOSPI"), ("현대모비스", "012330", "KOSPI"),
+    ("한화에어로스페이스", "012450", "KOSPI"), ("두산에너빌리티", "034020", "KOSPI"),
+    ("하나금융지주", "086790", "KOSPI"), ("HD현대중공업", "329180", "KOSPI"),
+    ("LG전자", "066570", "KOSPI"), ("삼성화재", "000810", "KOSPI"),
+    ("NAVER", "035420", "KOSPI"), ("LS ELECTRIC", "010120", "KOSPI"),
+    ("삼성에스디에스", "018260", "KOSPI"), ("HMM", "011200", "KOSPI"),
+    ("POSCO홀딩스", "005490", "KOSPI"), ("우리금융지주", "316140", "KOSPI"),
+    ("효성중공업", "298040", "KOSPI"), ("메리츠금융지주", "138040", "KOSPI"),
+    ("고려아연", "010130", "KOSPI"), ("HD현대일렉트릭", "267260", "KOSPI"),
+    ("LG화학", "051910", "KOSPI"), ("한국전력", "015760", "KOSPI"),
+    ("HD한국조선해양", "009540", "KOSPI"), ("한미반도체", "042700", "KOSPI"),
+    ("KT&G", "033780", "KOSPI"), ("포스코퓨처엠", "003670", "KOSPI"),
+    ("현대글로비스", "086280", "KOSPI"), ("한화오션", "042660", "KOSPI"),
+    ("SK텔레콤", "017670", "KOSPI"), ("LG", "003550", "KOSPI"),
+    ("SK이노베이션", "096770", "KOSPI"), ("기업은행", "024110", "KOSPI"),
+    ("삼성중공업", "010140", "KOSPI"), ("삼성E&A", "028050", "KOSPI"),
+    ("미래에셋증권", "006800", "KOSPI"), ("카카오", "035720", "KOSPI"),
+    ("한화시스템", "272210", "KOSPI"), ("알테오젠", "196170", "KOSDAQ"),
+    ("HD현대", "267250", "KOSPI"), ("현대오토에버", "307950", "KOSPI"),
+    ("KT", "030200", "KOSPI"), ("한진칼", "180640", "KOSPI"),
+    ("에이피알", "278470", "KOSPI"), ("대한항공", "003490", "KOSPI"),
+    ("DB손해보험", "005830", "KOSPI"), ("레인보우로보틱스", "277810", "KOSDAQ"),
+    ("에코프로비엠", "247540", "KOSDAQ"), ("S-Oil", "010950", "KOSPI"),
+    ("카카오뱅크", "323410", "KOSPI"), ("에코프로", "086520", "KOSDAQ"),
+    ("한국항공우주", "047810", "KOSPI"), ("LG씨엔에스", "064400", "KOSPI"),
+    ("크래프톤", "259960", "KOSPI"), ("HD현대마린솔루션", "443060", "KOSPI"),
+    ("삼양식품", "003230", "KOSPI"), ("삼성에피스홀딩스", "0126Z0", "KOSPI"),
+    ("두산", "000150", "KOSPI"), ("NH투자증권", "005940", "KOSPI"),
+    ("LIG디펜스앤에어로스페이스", "079550", "KOSPI"), ("포스코인터내셔널", "047050", "KOSPI"),
+    ("현대건설", "000720", "KOSPI"), ("아모레퍼시픽", "090430", "KOSPI"),
+    ("한국타이어앤테크놀로지", "161390", "KOSPI"), ("LG이노텍", "011070", "KOSPI"),
+    ("한국금융지주", "071050", "KOSPI"), ("하이브", "352820", "KOSPI"),
+    ("현대로템", "064350", "KOSPI"), ("주성엔지니어링", "036930", "KOSDAQ"),
+    ("가온전선", "000500", "KOSPI"), ("LS", "006260", "KOSPI"),
+    ("코웨이", "021240", "KOSPI"), ("삼성증권", "016360", "KOSPI"),
+    ("SK바이오팜", "326030", "KOSPI"), ("GS", "078930", "KOSPI"),
+    ("LG유플러스", "032640", "KOSPI"), ("키움증권", "039490", "KOSPI"),
+    ("한미약품", "128940", "KOSPI"), ("이수페타시스", "007660", "KOSPI"),
+    ("유한양행", "000100", "KOSPI"), ("한화솔루션", "009830", "KOSPI"),
+    ("한화", "000880", "KOSPI"), ("삼성카드", "029780", "KOSPI"),
+    ("삼천당제약", "000250", "KOSDAQ"), ("오리온", "271560", "KOSPI"),
+    ("대우건설", "047040", "KOSPI"), ("카카오페이", "377300", "KOSPI"),
+    ("맥쿼리인프라", "088980", "KOSPI"), ("두산밥캣", "241560", "KOSPI"),
+]
+TOP_US_100 = [t for t, _ in US_TOP100_SNAPSHOT]
+# GS(골드만삭스 티커 vs 국내 GS)처럼 이름이
+# 겹치면 가격·수급 딕셔너리 키가 충돌하므로 국내 종목을 구분해 표기한다.
+TOP_KR_100_NAMES = [f"{n}(국내)" if n in set(TOP_US_100) else n
+                    for n, _, _ in KR_TOP100_SNAPSHOT]
+US_COMPANY_NAME = dict(US_TOP100_SNAPSHOT)
+KR_TOP100_TICKER = {disp: f"{c}.KS" if m == "KOSPI" else f"{c}.KQ"
+                    for disp, (_, c, m) in zip(TOP_KR_100_NAMES,
+                                               KR_TOP100_SNAPSHOT)}
+
+def universe_basis_caption() -> str:
+    """추천 유니버스 구성 근거 한 줄 (데일리·챗봇·스냅샷 공용)."""
+    return (f"유니버스: 국내 코스피+코스닥 통합 보통주 시총 상위 100종목"
+            f"(네이버 금융 시총 순위) + 해외 미국 상장 보통주·ADR 시총 "
+            f"상위 100종목(Nasdaq screener), {UNIVERSE_SNAPSHOT_DATE} "
+            "장중 조회 스냅샷 기준. 우선주·ETF·ETN·스팩·채권성 증권은 "
+            "제외했고(리츠·인프라 상장증권은 포함), 동일 회사 복수 "
+            "클래스는 하나만 넣었습니다. ADR이 포함돼 국내 종목과 "
+            "겹치는 종목(SK하이닉스 ADR 등)이 있을 수 있고, 이름이 "
+            "겹치는 GS는 국내 종목을 GS(국내)로 구분합니다. "
+            "스냅샷이라 시총 순위가 바뀌면 갱신이 필요합니다.")
 
 THEME_MAP = {
     "AI/반도체": ["NVDA", "TSM", "AVGO", "ASML", "AMD", "QCOM", "삼성전자", "SK하이닉스", "한미반도체"],
@@ -467,6 +577,7 @@ KR_CODE_MAP = {
     "두산에너빌리티": "034020.KS",
     "대한항공": "003490.KS",
     "KT": "030200.KS",
+    "KT(국내)": "030200.KS",
     "SK": "034730.KS",
     "에코프로": "086520.KQ",
     "아모레퍼시픽": "090430.KS",
@@ -497,6 +608,7 @@ KR_CODE_MAP = {
     "한진칼": "180640.KS",
     "팬오션": "028670.KS",
     "GS": "078930.KS",
+    "GS(국내)": "078930.KS",
     "한국가스공사": "036460.KS",
     "포스코인터내셔널": "047050.KS",
     "두산": "000150.KS",
@@ -516,6 +628,36 @@ KR_CODE_MAP = {
     "콘텐트리중앙": "036420.KS",
     "JYP Ent.": "035900.KQ",
     "에스엠": "041510.KQ",
+    # 2026-12-17 시총 상위 100 스냅샷에서 새로 들어온 종목 코드
+    "LS ELECTRIC": "010120.KS",
+    "효성중공업": "298040.KS",
+    "HD현대일렉트릭": "267260.KS",
+    "HD한국조선해양": "009540.KS",
+    "SK텔레콤": "017670.KS",
+    "삼성E&A": "028050.KS",
+    "한화시스템": "272210.KS",
+    "현대오토에버": "307950.KS",
+    "에이피알": "278470.KS",
+    "레인보우로보틱스": "277810.KQ",
+    "한국항공우주": "047810.KS",
+    "LG씨엔에스": "064400.KS",
+    "HD현대마린솔루션": "443060.KS",
+    "삼양식품": "003230.KS",
+    "삼성에피스홀딩스": "0126Z0.KS",
+    "NH투자증권": "005940.KS",
+    "LIG디펜스앤에어로스페이스": "079550.KS",
+    "LG이노텍": "011070.KS",
+    "하이브": "352820.KS",
+    "현대로템": "064350.KS",
+    "주성엔지니어링": "036930.KQ",
+    "가온전선": "000500.KS",
+    "LG유플러스": "032640.KS",
+    "키움증권": "039490.KS",
+    "이수페타시스": "007660.KS",
+    "삼성카드": "029780.KS",
+    "삼천당제약": "000250.KQ",
+    "대우건설": "047040.KS",
+    "맥쿼리인프라": "088980.KS",
 }
 
 def get_yf_ticker(name_or_ticker: str) -> str:
@@ -1203,7 +1345,7 @@ def flow_indicators(df: pd.DataFrame) -> tuple:
 def flow_summary_fast(df: pd.DataFrame) -> dict:
     """flow_indicators의 요약 dict만 numpy로 계산한다(시계열 DataFrame 미생성).
 
-    버킷 백테스트는 월말마다 30종목의 요약만 필요한데, 전체 지표
+    버킷 백테스트는 월말마다 종목 요약만 필요한데, 전체 지표
     시계열을 만들면 그게 데일리 조회 시간의 큰 몫이었다. 값은
     flow_indicators 요약과 같아야 한다(단위 테스트로 대조)."""
     if df is None or df.empty or "Close" not in df.columns or "Volume" not in df.columns:
@@ -1769,9 +1911,11 @@ def _bucket_score_window(bucket: str, window: pd.DataFrame,
     if bucket == "매크로":
         # macro_window 키는 MACRO_DICT 키(예: "미국 10년물 국채금리")다.
         # transforms 키도 같은 이름이어야 금리는 변화폭(diff)으로 본다.
+        # macro_window 키는 화면 라벨(DAILY_BUCKET_MACRO 키)이다.
+        # 예전에는 MACRO_DICT 키로 transforms를 넘겨 금리 diff 변환이
+        # 적용되지 않고 변화율로 계산됐다.
         score, reasons, cautions, _ = bucket_macro_score(
-            close, macro_window, {"미국 10년물 국채금리": "diff",
-                                "미국 10Y-2Y 장단기 금리차": "diff"})
+            close, macro_window, {"미국 10년물 금리": "diff"})
         return score, reasons, cautions
     return 0.0, [], ["알 수 없는 버킷"]
 
@@ -1793,6 +1937,94 @@ BUCKET_RULE_DETAIL = {
                "매크로만 남긴다. 기대 수익률 = Σ 베타 × 최근 20일 매크로 변화(%p), "
                "점수 = 50 + 5 × 기대 수익률(-10%p→0점, +10%p→100점)."),
 }
+
+def _macro_scores_matrix(frames, names, window_end, macro_window,
+                         transforms=None) -> dict:
+    """매크로 버킷 점수를 전 종목 행렬 연산으로 한 번에 계산한다.
+
+    bucket_macro_score를 종목마다 호출하면 백테스트에서 월말×200종목
+    회귀가 반복돼 매크로 버킷만 7초 넘게 걸렸다(합성 200종목 기준).
+    산식은 같다: 종목별 최근 252행 윈도우, 매크로별 단변량 베타,
+    R²(소수 3자리 반올림)≥0.05인 매크로만, 기대수익률=Σ 반올림한
+    베타×최근 20일 매크로 변화(%p), 점수=50+5×기대(-10~10%p 클립).
+    거래일 달력이 다른 종목은 결측 행을 마스크로 제외해, 종목 자체
+    거래일만으로 계산하던 기존 방식과 같은 관측 쌍을 쓴다."""
+    transforms = transforms or {}
+    closes = {}
+    for k in names:
+        f = frames[k]
+        pos = f.index.searchsorted(window_end, side="right")
+        w = f.iloc[max(0, pos - 252):pos]
+        closes[k] = pd.Series(w["Close"]).dropna().astype(float) \
+            if "Close" in w.columns else pd.Series(dtype=float)
+    prices = pd.DataFrame(closes).sort_index()
+    if prices.empty:
+        return {k: 0.0 for k in names}
+    obs = prices.notna().to_numpy()
+    obs_count = obs.sum(axis=0)
+    filled = prices.ffill().to_numpy(dtype=float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rets = np.vstack([np.full((1, filled.shape[1]), np.nan),
+                          filled[1:] / filled[:-1] - 1])
+    # 종목 자체 거래일이고 직전 관측이 있을 때만 수익률 관측으로 친다
+    # (휴장일 행의 0% 수익률을 회귀에 넣지 않기 위해서다).
+    prior_obs = np.vstack([np.zeros((1, filled.shape[1]), dtype=bool),
+                           np.cumsum(obs, axis=0)[:-1] > 0])
+    y_valid = obs & prior_obs & ~np.isnan(rets)
+    y0 = np.where(y_valid, rets, 0.0)
+    expected = np.zeros(len(names))
+    has_contrib = np.zeros(len(names), dtype=bool)
+    for label, series in (macro_window or {}).items():
+        s = pd.Series(series).dropna().astype(float)
+        if len(s) < 30:
+            continue
+        vals = s.to_numpy(dtype=float)
+        change = np.full(len(vals), np.nan)
+        if transforms.get(label) == "diff":
+            change[1:] = np.diff(vals)
+        else:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                change[1:] = vals[1:] / vals[:-1] - 1
+        x = pd.Series(change, index=s.index).reindex(prices.index) \
+            .to_numpy(dtype=float)
+        x_valid = ~np.isnan(x)
+        if len(vals) < 21:
+            continue
+        if transforms.get(label) == "diff":
+            change20 = float(vals[-1] - vals[-21])
+        else:
+            prev = float(vals[-21])
+            change20 = float(vals[-1] / prev - 1) if prev != 0 else 0.0
+        mask = y_valid & x_valid[:, None]
+        n = mask.sum(axis=0).astype(float)
+        x0 = np.where(x_valid, x, 0.0)
+        sx = (mask * x0[:, None]).sum(axis=0)
+        sy = (mask * y0).sum(axis=0)
+        sxx = (mask * (x0 ** 2)[:, None]).sum(axis=0)
+        syy = (mask * y0 ** 2).sum(axis=0)
+        sxy = (mask * x0[:, None] * y0).sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cxx = sxx - sx ** 2 / n
+            cyy = syy - sy ** 2 / n
+            cxy = sxy - sx * sy / n
+            beta = np.where(cxx > 0, cxy / np.where(cxx > 0, cxx, 1), np.nan)
+            corr = np.where((cxx > 0) & (cyy > 0),
+                            cxy / np.sqrt(np.where((cxx > 0) & (cyy > 0),
+                                                   cxx * cyy, 1)), np.nan)
+        # 기존 macro_sensitivity와 같은 반올림: 베타 4자리, R² 3자리
+        beta_r = np.round(beta, 4)
+        r2_r = np.round(corr ** 2, 3)
+        ok = (n >= 30) & (cxx > 0) & (r2_r >= 0.05) & ~np.isnan(beta_r)
+        expected = expected + np.where(ok, beta_r * change20 * 100, 0.0)
+        has_contrib |= ok
+    scores = {}
+    for j, k in enumerate(names):
+        if obs_count[j] < 65 or not has_contrib[j]:
+            scores[k] = 0.0
+        else:
+            total = float(np.clip(expected[j], -10, 10))
+            scores[k] = float(np.clip(50 + 5 * total, 0, 100))
+    return scores
 
 def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
                     regime_scores: pd.Series | None = None,
@@ -1830,7 +2062,10 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
     if len(prices) < 252:
         return None
     # 월말 리밸런싱 날짜 (마지막 달은 제외 — 보유 기간이 없음)
-    month_ends = prices.resample("M").last().index
+    try:
+        month_ends = prices.resample("ME").last().index
+    except ValueError:  # 구버전 pandas는 "ME"를 모른다
+        month_ends = prices.resample("M").last().index
     if len(month_ends) < 7:
         return None
     rets = prices.pct_change()
@@ -1870,13 +2105,19 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         if regime_scores is not None and not regime_scores.empty:
             pos = regime_scores.index.searchsorted(window_end, side="right")
             rs = float(regime_scores.iloc[pos - 1]) if pos > 0 else None
-        scores = {}
-        for k in names:
-            f = frames[k]
-            pos = f.index.searchsorted(window_end, side="right")
-            w = f.iloc[max(0, pos - 252):pos]
-            sc, _, _ = _bucket_score_window(bucket, w, mw, rs)
-            scores[k] = sc
+        if bucket == "매크로":
+            # 200종목×월말 회귀를 행렬 연산으로 한 번에 (산식 동일)
+            scores = _macro_scores_matrix(
+                frames, names, window_end, mw,
+                {"미국 10년물 금리": "diff"})
+        else:
+            scores = {}
+            for k in names:
+                f = frames[k]
+                pos = f.index.searchsorted(window_end, side="right")
+                w = f.iloc[max(0, pos - 252):pos]
+                sc, _, _ = _bucket_score_window(bucket, w, mw, rs)
+                scores[k] = sc
         top = sorted(scores, key=scores.get, reverse=True)[:n]
         holdings_last = top
         nxt = month_ends[i + 1]
@@ -3147,16 +3388,18 @@ MACRO_PRESETS = {
 }
 
 
-# 데일리 브리핑 유니버스: 미국·한국 대형주 각 15개(총 30종목). 추천은 시장별
-# 상위 5개씩 총 10종목. 100종목 스크리너를 매일 돌리면 느려지므로, 데일리는
-# 검증 가능한 규칙으로 이 30종목만 본다.
-DAILY_UNIVERSE_US = ["NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
-                     "AVGO", "TSM", "JPM", "LLY", "XOM", "COST",
-                     "WMT", "MA", "V"]
-DAILY_UNIVERSE_KR = ["삼성전자", "SK하이닉스", "현대차", "기아", "NAVER", "카카오",
-                     "LG에너지솔루션", "삼성바이오로직스", "셀트리온", "KB금융",
-                     "한화에어로스페이스", "HD현대중공업",
-                     "POSCO홀딩스", "삼성전기", "LG화학"]
+# 데일리 브리핑 유니버스: 국내 시총 상위 100 + 해외(미국 상장) 시총
+# 상위 100, 총 200종목 (스냅샷 근거는 파일 앞부분 UNIVERSE_SNAPSHOT
+# 주석과 universe_basis_caption 참고). 추천은 시장별 상위 5개씩 총
+# 10종목, 버킷은 시장별 상위 3개씩이다. 종목이 늘어난 만큼 info는
+# 1차 점수 상위 후보에만 조회하고(아래 fetch_daily_briefing), 가격은
+# 일괄 다운로드로 받는다.
+DAILY_UNIVERSE_US = TOP_US_100
+DAILY_UNIVERSE_KR = TOP_KR_100_NAMES
+# info(밸류에이션) 조회 대상: 1차 점수(모멘텀+수급+레짐, 밸류 제외)
+# 시장별 상위 N개 + 시황 버킷 1차 상위 종목. 200종목 전부 info를
+# 받으면 조회 대기와 야후 차단 위험이 커진다.
+DAILY_INFO_SHORTLIST_PER_MARKET = 30
 # 데일리 지수: (화면 라벨, fetch_data용 이름). FRED 금리는 MACRO_DICT 키를 쓴다.
 DAILY_INDEX = [
     ("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11"), ("S&P500", "^GSPC"),
@@ -3276,7 +3519,7 @@ def etf_concentration_note(picks_df) -> str:
 # 기간을 줄인 만큼 콜드 가격 조회에서 받는 행 수가 줄어든다.
 # 3년치가 필요한 건 버킷 백테스트뿐인데, 그건 최대 6시간 캐시
 # (_cached_bucket_backtest)가 자체 조회한다. 예전처럼 프리페치에서
-# 유니버스 30종목+버킷 매크로+벤치마크를 전부 3년치로 받으면, 백테스트
+# 유니버스 200종목+버킷 매크로+벤치마크를 전부 3년치로 받으면, 백테스트
 # 캐시가 살아 있는 대부분의 데일리 재조회에서도 쓰지 않는 2년치를
 # 매번 다시 받는 셈이라 가격·info 구간(콜드 약 18초)이 길어졌다.
 DAILY_PREFETCH_DAYS = 200
@@ -3337,10 +3580,9 @@ def _close_frame_from(fetched, names, days=None, now=None):
 def format_section_timings(timings: dict) -> str:
     """데일리 구간별 소요시간 dict -> 캡션 한 줄. 없는 구간은 생략.
 
-    가격과 info는 같은 풀에서 병렬로 받으므로 각 값은 '그 종류의
-    마지막 작업이 끝난 시점'(시작 기준 경과초)이다. 둘의 합이 아니라
-    큰 쪽이 프리페치 전체 시간과 같다. price/info가 있으면 옛
-    prefetch 합계는 중복이라 표시하지 않는다."""
+    가격 조회는 프리페치 구간, info 조회는 1차 상위 후보만 받는
+    별도 구간 소요시간이다. price/info가 있으면 옛 prefetch 합계는
+    중복이라 표시하지 않는다."""
     timings = timings or {}
     labels = [("price", "가격 조회"), ("info", "info 조회"),
               ("index_regime", "지수·레짐"), ("picks", "추천 계산"),
@@ -3391,12 +3633,37 @@ def daily_info_coverage(info_by: dict, names) -> dict:
             "naver": sum(1 for r in rows
                          if r and "네이버" in str(r.get("데이터 출처", "")))}
 
+def daily_info_shortlist(prelim_rows, flow_rows=None,
+                         per_market=DAILY_INFO_SHORTLIST_PER_MARKET,
+                         flow_per_market=10) -> list:
+    """info(밸류에이션) 조회 대상 종목 목록.
+
+    유니버스가 200종목이라 전부 info를 받으면 조회 대기와 야후 차단
+    위험이 커진다. 1차 점수(모멘텀+수급+레짐, 밸류에이션 제외)
+    시장별 상위 per_market개와, 시황 버킷 1차 점수 시장별 상위
+    flow_per_market개(배당 가점 반영용)의 합집합만 조회한다.
+    1차 순위가 낮아 제외된 종목은 밸류에이션 점수를 받을 기회가
+    없다는 한계가 있어 화면 캡션에 명시한다."""
+    def _top(rows, n):
+        by_market = {}
+        for r in sorted(rows or [], key=lambda r: -r.get("점수", 0)):
+            lst = by_market.setdefault(r.get("시장"), [])
+            if len(lst) < n and r.get("종목") not in lst:
+                lst.append(r["종목"])
+        return [name for market in ("미국", "한국")
+                for name in by_market.get(market, [])]
+    out = []
+    for name in _top(prelim_rows, per_market) + _top(flow_rows, flow_per_market):
+        if name not in out:
+            out.append(name)
+    return out
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _fetch_daily_info(name):
     """추천 점수용 밸류에이션 info 1종목. 가격 조회와 독립이라
     프리페치 풀에서 가격과 동시에 돌린다. Fwd PER·ROE·배당은
-    천천히 변하므로 6시간 캐시해 데일리 재조회 때 info 30개를
-    다시 받지 않는다(화면 캡션에 캐시 기준 명시)."""
+    천천히 변하므로 6시간 캐시해 데일리 재조회 때 다시 받지 않는다
+    (화면 캡션에 캐시 기준 명시). 조회 대상은 1차 상위 후보만이다."""
     row = None
     try:
         info = yf.Ticker(get_yf_ticker(name)).info or {}
@@ -3439,7 +3706,11 @@ def _fetch_daily_info(name):
 #   (값은 동일해야 하며, 새 경로로 다시 계산하게 버전 상향)
 # v7-daily-info-naver: 데일리 info 한국 종목 네이버 폴백 + 가격/info
 #   소요시간 분리·커버리지 캡션 (옛 브리핑 캐시의 빈칸 표를 무효화)
-BACKTEST_CACHE_VERSION = "v8-prefetch-slim-fred-cache"
+# v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
+# v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
+#   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
+#   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
+BACKTEST_CACHE_VERSION = "v9-top100-universe"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3606,42 +3877,32 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     _t0 = time.time()
     _timings = {}
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
-    # 0) 프리페치: 지수·레짐·유니버스·버킷 매크로·벤치마크 가격과
-    #    종목 info를 이름별 최장 기간 한 번씩, 한 풀에서 동시에 받는다.
-    #    단계마다 풀을 따로 돌리면 단계 수만큼 대기가 쌓이고 같은 자산을
-    #    기간만 바꿔 중복 다운로드했다(데일리 첫 조회 2분 요인).
-    fetched, info_prefetch = {}, {}
+    # 0) 프리페치: 지수·레짐·유니버스(200종목)·버킷 매크로 가격을
+    #    이름별 최장 기간 한 번씩, 기간별로 묶어 일괄 다운로드한다.
+    #    info(밸류에이션)는 200종목 전부 받지 않고, 1차 점수 상위
+    #    후보만 추천 단계에서 따로 조회한다(daily_info_shortlist).
+    fetched = {}
     try:
         _now = pd.Timestamp.now()
-        # 가격은 기간별로 묶어 야후 일괄 다운로드(fetch_many)로 받고,
-        # 종목 info는 같은 풀에서 동시에 받는다.
         _by_days = {}
         for _name, _days in daily_prefetch_plan().items():
             _by_days.setdefault(_days, []).append(_name)
         with ThreadPoolExecutor(max_workers=16) as ex:
-            futs = {}
-            for _days, _names in _by_days.items():
-                futs[ex.submit(fetch_many, _names,
-                               _now - pd.Timedelta(days=_days))] = ("price", None)
-            for _name in universe:
-                futs[ex.submit(_fetch_daily_info, _name)] = ("info", _name)
+            futs = [ex.submit(fetch_many, _names,
+                              _now - pd.Timedelta(days=_days))
+                    for _days, _names in _by_days.items()]
             for fut in as_completed(futs):
-                _kind, _name = futs[fut]
                 try:
                     _res = fut.result()
                 except Exception:
                     _res = None
-                # 종류별 마지막 완료 시점 기록(병렬이라 합산 아님)
-                _timings[_kind] = round(time.time() - _t0, 1)
-                if _kind == "price":
-                    if isinstance(_res, dict):
-                        fetched.update(_res)
-                else:
-                    info_prefetch[_name] = _res
+                if isinstance(_res, dict):
+                    fetched.update(_res)
     except Exception:
         pass  # 개별 실패는 아래 단계에서 failed로 드러난다
-    _timings["prefetch"] = round(time.time() - _t0, 1)
-    out["info_coverage"] = daily_info_coverage(info_prefetch, universe)
+    _timings["price"] = round(time.time() - _t0, 1)
+    _timings["prefetch"] = _timings["price"]
+    out["universe_basis"] = universe_basis_caption()
     _t_stage = time.time()
     # 1) 지수 한눈에 (최근 30일) — ffill 없는 종가표로 전일 대비를 정확히 계산
     try:
@@ -3695,18 +3956,20 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     try:
         start120 = pd.Timestamp.now() - pd.Timedelta(days=120)
         ohlcv_win = {n: fetched[n] for n in universe if n in fetched}
-        prices = pd.DataFrame()
+        _series = {}
         for n in universe:
             d = ohlcv_win.get(n)
             if d is None:
                 continue
-            s120 = d.loc[d.index >= start120.normalize(), "Close"].rename(n)
-            if s120.empty:
-                continue
-            prices = s120.to_frame() if prices.empty else prices.join(s120, how="outer")
-        prices = prices.sort_index() if not prices.empty else prices
+            s120 = d.loc[d.index >= start120.normalize(), "Close"]
+            if not s120.empty:
+                _series[n] = s120
+        prices = (pd.DataFrame(_series).sort_index()
+                  if _series else pd.DataFrame())
         # 1차 조회에서 빠진 종목은 야후 직접 경로로 1회 재시도한다.
-        missing = [n for n in universe if n not in prices.columns]
+        # fetch_many가 이미 개별 폴백을 했으므로, 대량 실패 시 재시도가
+        # 조회 시간을 폭발시키지 않게 시총 순위 앞쪽 30개까지만 한다.
+        missing = [n for n in universe if n not in prices.columns][:30]
         if missing:
             with ThreadPoolExecutor(max_workers=8) as ex:
                 futs = {ex.submit(_daily_price_retry, n, start120): n for n in missing}
@@ -3719,31 +3982,62 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                         prices = prices.join(s, how="outer") if not prices.empty else s.to_frame()
             prices = prices.sort_index()
 
-        # 수급은 받아 둔 가격으로 로컬 계산, info는 프리페치 결과 재사용.
-        # 가격 조회가 실패한 종목만 120일치를 따로 받아 수급을 계산한다.
-        flow_by, info_by = {}, dict(info_prefetch)
+        # 수급은 받아 둔 가격으로 로컬 계산(요약 전용 고속 경로, 값은
+        # flow_indicators 요약과 같다). 가격 조회가 실패한 종목은
+        # 수급도 계산하지 않는다(추가 개별 조회로 시간을 늘리지 않음).
+        flow_by, info_by = {}, {}
         for name in universe:
             try:
                 d3 = ohlcv_win.get(name)
                 df = (d3.loc[d3.index >= start120.normalize()]
-                      if d3 is not None else fetch_data(name, start120))
-                summ, _ = flow_indicators(df) if df is not None else ({}, pd.DataFrame())
+                      if d3 is not None else None)
+                summ = flow_summary_fast(df) if df is not None else {}
             except Exception:
                 summ = {}
             flow_by[name] = summ
-        picks = []
+        # 1차 점수(밸류에이션 제외)로 전 종목을 줄 세우고, 상위 후보만
+        # info를 조회해 최종 점수에 밸류에이션을 반영한다.
+        _prelim_rows, _flow_rows = [], []
         for name in universe:
             if name not in prices.columns:
                 out["failed"].append(f"{name} 가격 조회 실패")
                 continue
+            _m0 = daily_pick_metrics(prices[name], flow_by.get(name, {}), None)
+            if _m0 is None:
+                out["failed"].append(f"{name} 데이터 부족(65일 미만)")
+                continue
+            _market = "미국" if name in DAILY_UNIVERSE_US else "한국"
+            _prelim_rows.append({
+                "종목": name, "시장": _market,
+                "점수": daily_pick_score(_m0, out["regime_score"])[0]})
+            _flow_rows.append({
+                "종목": name, "시장": _market,
+                "점수": bucket_flow_score(_m0, out["regime_score"])[0]})
+        _shortlist = daily_info_shortlist(_prelim_rows, _flow_rows)
+        _t_info = time.time()
+        if _shortlist:
+            with ThreadPoolExecutor(max_workers=16) as ex:
+                _ifuts = {ex.submit(_fetch_daily_info, n): n
+                          for n in _shortlist}
+                for _fut in as_completed(_ifuts):
+                    try:
+                        info_by[_ifuts[_fut]] = _fut.result()
+                    except Exception:
+                        info_by[_ifuts[_fut]] = None
+        _timings["info"] = round(time.time() - _t_info, 1)
+        out["info_coverage"] = daily_info_coverage(info_by, _shortlist)
+        out["info_shortlist_n"] = len(_shortlist)
+        picks = []
+        for name in _shortlist:
             metrics = daily_pick_metrics(prices[name], flow_by.get(name, {}),
                                          info_by.get(name))
             if metrics is None:
-                out["failed"].append(f"{name} 데이터 부족(65일 미만)")
                 continue
             score, reasons, cautions = daily_pick_score(metrics, out["regime_score"])
             picks.append({
-                "종목": name, "시장": "미국" if name in DAILY_UNIVERSE_US else "한국",
+                "종목": name,
+                "회사명": US_COMPANY_NAME.get(name, name),
+                "시장": "미국" if name in DAILY_UNIVERSE_US else "한국",
                 "데일리 점수": round(score, 1),
                 "1개월(%)": round(metrics["1개월 수익률(%)"], 1) if not np.isnan(metrics["1개월 수익률(%)"]) else np.nan,
                 "3개월(%)": round(metrics["3개월 수익률(%)"], 1) if not np.isnan(metrics["3개월 수익률(%)"]) else np.nan,
@@ -3770,7 +4064,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             chg = chg.sort_values("전일 대비(%)", ascending=False)
             out["movers_up"], out["movers_down"] = daily_movers(chg)
             # 한국 추천 상위 5개만 네이버 실수급으로 교차확인한다.
-            # 전체 유니버스(15개)가 아니라 추천 종목만 조회해 시간을 아끼고,
+            # 전체 유니버스가 아니라 추천 종목만 조회해 시간을 아끼고,
             # fetch_investor_flows 자체도 1시간 캐시다.
             if out["picks_kr"] is not None and not out["picks_kr"].empty:
                 _kr_names = tuple(out["picks_kr"]["종목"].tolist())
@@ -3822,7 +4116,9 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                 else:
                     sc, rs, cs, _ = bucket_macro_score(
                         win["Close"], macro_today, {"미국 10년물 금리": "diff"})
-                rows.append({"종목": name, "시장": "미국" if name in DAILY_UNIVERSE_US else "한국",
+                rows.append({"종목": name,
+                             "회사명": US_COMPANY_NAME.get(name, name),
+                             "시장": "미국" if name in DAILY_UNIVERSE_US else "한국",
                              "버킷 점수": round(float(sc), 1),
                              "근거": " · ".join(rs) if rs else "—",
                              "주의": " · ".join(cs) if cs else "—"})
@@ -4225,7 +4521,8 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
                           for _, r in picks_b.iterrows()]
             return "\n".join(lines) + footer
         lines = ["오늘의 추천 종목 Top 10이에요. 점수 = 모멘텀(30) + 수급(30) + "
-                 "밸류에이션(20) + 레짐 적합(20)입니다."]
+                 "밸류에이션(20) + 레짐 적합(20)입니다.",
+                 brief.get("universe_basis") or universe_basis_caption()]
         for market, key in (("🇺🇸 미국", "picks_us"), ("🇰🇷 한국", "picks_kr")):
             dfp = _chat_df(brief, key)
             lines.append(f"\n**{market} 상위 {len(dfp)}개**")
@@ -4277,10 +4574,11 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
                     f"{_chat_num(worst['버킷 수익률(%)'], 1, sign=True)}%")
             if bt.get("holdings_last"):
                 lines.append(f"- 마지막 리밸런싱 보유: {', '.join(bt['holdings_last'])}")
-        lines.append("\n한계: 거래비용·세금·슬리피지 미반영, 현재 유니버스 기준이라 "
-                     "생존 편향이 있고, 과거 성과가 미래 수익을 보장하지 않습니다. "
-                     "리밸런싱 기록 전체는 데일리 탭 버킷 상세보기에서 CSV로 "
-                     "받을 수 있어요.")
+        lines.append(f"\n한계: 거래비용·세금·슬리피지 미반영, "
+                     f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 유니버스를 "
+                     "과거에 그대로 적용해 생존 편향이 크고, 과거 성과가 미래 "
+                     "수익을 보장하지 않습니다. 리밸런싱 기록 전체는 데일리 탭 "
+                     "버킷 상세보기에서 CSV로 받을 수 있어요.")
         return "\n".join(lines) + footer
     if intent == "flow":
         if flow_row is not None:
@@ -4374,7 +4672,7 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
                                  f"{asof_label(r.get('기준일'))}).")
         if not found:
             lines.append("\n오늘 추천·버킷·수급·급등락 데이터에는 이 종목이 없어요. "
-                         "데일리 유니버스(미국·한국 대형주 각 15개) 밖 종목이거나 "
+                         "데일리 유니버스(국내·해외 시총 상위 각 100종목) 밖 종목이거나 "
                          "오늘 상위권에 들지 못한 경우예요. 기술적 분석 탭에서 "
                          "종목명을 넣어 직접 확인하거나, 아래 스냅샷으로 "
                          "덕칠이(Muse)에게 물어보세요.")
@@ -4397,6 +4695,8 @@ def chatbot_context_text(question, brief) -> str:
                      f"지수 {brief.get('index_asof', '기준일 미상')} · "
                      f"레짐 팩터 {brief.get('regime_asof', '기준일 미상')} · "
                      f"추천 가격 {brief.get('picks_asof', '기준일 미상')}")
+        lines.append(brief.get("universe_basis")
+                     or universe_basis_caption())
         idx = _chat_df(brief, "index_rows")
         if not idx.empty:
             lines.append("\n## 주요 지수·매크로")
@@ -6194,7 +6494,7 @@ with tab9:
         st.caption(f"조회 시각 {brief['fetched_at']} KST · 지수 {brief.get('index_asof', '기준일 미상')} · "
                    + (f"조회 소요 {_elapsed:.0f}초(1시간 캐시) · " if _elapsed else "")
                    + (f"구간별: {_timing_txt} · " if _timing_txt else "")
-                   + (lambda c: (f"info 성공 {c['ok']}/{c['total']}"
+                   + (lambda c: (f"info(1차 상위 후보) 성공 {c['ok']}/{c['total']}"
                                  f"(Fwd PER {c['fwd_per']}·ROE {c['roe']}"
                                  + (f"·네이버 보완 {c['naver']}" if c["naver"] else "")
                                  + ") · ") if c else "")(brief.get("info_coverage"))
@@ -6237,6 +6537,11 @@ with tab9:
         st.markdown("Risk-Off 국면이면 저변동성·배당에, Risk-On 국면이면 모멘텀에 가점을 줍니다.")
         st.caption(f"추천 종목 가격 {brief.get('picks_asof', '기준일 미상')} · "
                    "각 종목의 근거·주의를 표 아래 목록에서도 확인하세요. 추천은 투자 자문이 아닙니다.")
+        st.caption(brief.get("universe_basis") or universe_basis_caption())
+        st.caption("밸류에이션(Fwd PER·ROE)은 조회 속도를 위해 1차 점수"
+                   "(모멘텀+수급+레짐) 시장별 상위 30개 후보에만 조회해 "
+                   "반영합니다. 1차 순위가 낮아 제외된 종목은 밸류에이션 "
+                   "점수를 받을 기회가 없다는 한계가 있습니다.")
         show_cols = ["종목", "데일리 점수", "1개월(%)", "3개월(%)", "MFI", "CMF",
                      "RVOL", "Fwd PER", "ROE(%)"]
         for market, dfp in [("🇺🇸 미국", brief["picks_us"]), ("🇰🇷 한국", brief["picks_kr"])]:
@@ -6244,7 +6549,10 @@ with tab9:
             if dfp is None or dfp.empty:
                 st.info("추천 종목을 계산하지 못했습니다. 조회 실패 목록을 확인해 주세요.")
             else:
-                st.dataframe(dfp[show_cols], width="stretch", hide_index=True)
+                _cols = (["종목", "회사명"] + show_cols[1:]
+                         if "회사명" in dfp.columns
+                         and market.startswith("🇺🇸") else show_cols)
+                st.dataframe(dfp[_cols], width="stretch", hide_index=True)
                 # 근거·주의는 표 열로만 두면 가로로 밀려 안 보였다. 목록으로 따로 표시한다.
                 for _, r in dfp.iterrows():
                     st.markdown(f"- **{r['종목']}** ({r['데일리 점수']}점): {r['근거']}"
@@ -6288,7 +6596,10 @@ with tab9:
             if picks_b is None or picks_b.empty:
                 st.info("이 버킷의 추천 종목을 계산하지 못했습니다.")
             else:
-                cols_b = ["종목", "시장", "버킷 점수"] if "버킷 점수" in picks_b.columns else list(picks_b.columns)
+                cols_b = (["종목", "회사명", "시장", "버킷 점수"]
+                          if "회사명" in picks_b.columns
+                          else ["종목", "시장", "버킷 점수"]) \
+                    if "버킷 점수" in picks_b.columns else list(picks_b.columns)
                 st.dataframe(picks_b[cols_b], width="stretch", hide_index=True)
                 for _, r in picks_b.iterrows():
                     st.markdown(f"- **{r['종목']}** ({r['버킷 점수']}점): {r['근거']}"
@@ -6300,7 +6611,8 @@ with tab9:
             else:
                 st.markdown("**백테스트 — 같은 규칙, 월말 리밸런싱, 동일 비중 상위 5종목 "
                             f"(벤치마크: S&P500 50% + KOSPI 50%) · 기간 {bt['start']} ~ {bt['end']} "
-                            f"· {bt['months']}개월 · 거래비용·세금·슬리피지 미반영 · 현재 유니버스 기준(생존 편향 있음)**")
+                            f"· {bt['months']}개월 · 거래비용·세금·슬리피지 미반영 · "
+                            f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 유니버스를 과거에 그대로 적용(생존 편향 큼)**")
                 stt = bt["stats"]
                 metric_row([
                     ("누적 수익률", pct(stt.get("total_return"))),
@@ -6354,8 +6666,14 @@ with tab9:
                                    "레짐 적합을 중립으로 두고 계산했습니다.")
                     if _uni:
                         st.markdown("**유니버스** — " + ", ".join(_uni))
-                    st.markdown("**한계** — 거래비용·세금·슬리피지 미반영, 현재 유니버스 "
-                                "기준이라 생존 편향 있음, 배당 재투자 미반영(가격 수익률), "
+                    st.markdown("**한계** — 거래비용·세금·슬리피지 미반영, "
+                                f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 "
+                                "유니버스를 과거 3년에 그대로 적용해, 그 사이 "
+                                "상장폐지되거나 순위에서 밀려난 종목이 빠져 "
+                                "생존 편향이 기존 30종목 유니버스보다 큽니다. "
+                                "최근 상장한 대형주(ANT·SPCX·SKHY 등)는 과거 "
+                                "구간 데이터가 짧아 초기 리밸런싱에서 사실상 "
+                                "제외됩니다. 배당 재투자 미반영(가격 수익률), "
                                 "과거 성과가 미래 수익을 보장하지 않습니다.")
                     if _monthly is None or _monthly.empty:
                         st.caption("상세 기록이 없는 이전 계산 결과라 월별 표·"
@@ -6441,7 +6759,7 @@ with tab9:
             download_csv(_etf_all, "📥 연금 ETF 버킷 추천 CSV",
                          "pension_etf_picks.csv")
         # 4) 오늘의 급등·급락 (같은 유니버스)
-        st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 30종목 기준)")
+        st.markdown("#### 오늘의 급등 · 급락 (추천 유니버스 국내·해외 각 100종목 기준)")
         mc1, mc2 = st.columns(2)
         with mc1:
             st.markdown("##### 🔺 급등 Top 3")
