@@ -3534,7 +3534,9 @@ def daily_prefetch_plan():
     두 번씩 받았다. 이름별로 가장 긴 기간 한 번만 받아 각 단계에서
     잘라 쓰면 중복 다운로드가 사라지고 전부 한 번에 병렬 조회된다.
     유니버스·버킷 매크로는 오늘 점수에 필요한 만큼(200일)만 받고,
-    3년 백테스트 데이터는 6시간 캐시 함수가 따로 받는다."""
+    3년 백테스트 데이터는 6시간 캐시 함수가 따로 받는다.
+    연금 ETF 오늘 가격(41개)도 같은 프리페치에 넣어, 주식 구간이
+    끝난 뒤에야 ETF 가격을 받던 직렬 대기를 없앤다."""
     plan = {}
     def _need(name, days):
         if days > plan.get(name, 0):
@@ -3549,6 +3551,8 @@ def daily_prefetch_plan():
         _need(name, DAILY_PREFETCH_DAYS)
     for macro_key in DAILY_BUCKET_MACRO.values():
         _need(macro_key, DAILY_PREFETCH_DAYS)
+    for _etf_name in pension_etf_names():
+        _need(pension_etf_meta(_etf_name)["티커"], DAILY_PREFETCH_DAYS)
     return plan
 
 def _slice_days(df, days, now=None):
@@ -3587,8 +3591,8 @@ def format_section_timings(timings: dict) -> str:
     labels = [("price", "가격 조회"), ("info", "info 조회"),
               ("index_regime", "지수·레짐"), ("picks", "추천 계산"),
               ("bucket_today", "버킷 오늘 점수"),
-              ("bucket_backtest", "버킷 백테스트(3년 조회 포함, 오늘 점수와 병렬)"),
-              ("etf", "연금 ETF 버킷·백테스트")]
+              ("bucket_backtest", "버킷 백테스트(3년 조회 포함, 처음부터 병렬)"),
+              ("etf", "연금 ETF 버킷·백테스트(백테스트 처음부터 병렬)")]
     if not any(isinstance(timings.get(k), (int, float))
                for k in ("bucket_today", "bucket_backtest")):
         labels.insert(4, ("buckets", "버킷·백테스트"))
@@ -3737,10 +3741,13 @@ def _fetch_daily_info(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v11-early-backtest-overlap: 주식·연금 ETF 백테스트를 브리핑 맨 처음에
+#   제출해 프리페치·추천 계산과 겹치고, 데이터셋 잠금을 키별로 나눠
+#   주식/ETF 데이터셋을 병렬 조회, 연금 ETF 오늘 가격도 프리페치에 포함
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v10-picks-display-overlap"
+BACKTEST_CACHE_VERSION = "v11-early-backtest-overlap"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -3769,16 +3776,22 @@ def backtest_dataset_names(fetch_names, benchmark_tickers):
 # 남겨, 먼저 받은 버킷의 데이터를 나머지 버킷이 그대로 재사용한다.
 # 메모는 30분(fetch_data 캐시와 같은 수명)이라 오래된 데이터가
 # 백테스트 6시간 캐시보다 더 오래 굳지 않는다.
-_BACKTEST_DATASET_LOCK = threading.Lock()
+_BACKTEST_DATASET_GUARD = threading.Lock()
+_BACKTEST_DATASET_LOCKS = {}
 _BACKTEST_DATASET_MEMO = {}
 
 def _shared_backtest_dataset(names, start):
     """이름 목록의 3년치+워밍업 데이터를 한 번만 받아 공유한다.
 
-    동시 호출은 잠금에서 기다렸다가 같은 결과를 받는다. 전부 실패하면
-    메모에 남기지 않아 다음 호출이 다시 시도한다."""
+    같은 데이터셋의 동시 호출은 키별 잠금에서 기다렸다가 같은 결과를
+    받는다. 잠금을 키별로 나눈 이유: 예전 전역 잠금은 주식 데이터셋
+    조회(수십 초) 동안 연금 ETF 데이터셋 조회까지 막아, 두 데이터셋을
+    병렬로 받을 수 없었다. 전부 실패하면 메모에 남기지 않아 다음
+    호출이 다시 시도한다."""
     key = (tuple(names), normalize_start_date(start))
-    with _BACKTEST_DATASET_LOCK:
+    with _BACKTEST_DATASET_GUARD:
+        lock = _BACKTEST_DATASET_LOCKS.setdefault(key, threading.Lock())
+    with lock:
         hit = _BACKTEST_DATASET_MEMO.get(key)
         if hit is not None and time.time() - hit[0] < 1800:
             return hit[1]
@@ -3786,10 +3799,12 @@ def _shared_backtest_dataset(names, start):
         fetched = fetch_many(names, start)
         if fetched:
             now_ts = time.time()
-            for old_key in [k for k, v in _BACKTEST_DATASET_MEMO.items()
-                            if now_ts - v[0] >= 1800]:
-                del _BACKTEST_DATASET_MEMO[old_key]
-            _BACKTEST_DATASET_MEMO[key] = (now_ts, fetched)
+            with _BACKTEST_DATASET_GUARD:
+                for old_key in [k for k, v in _BACKTEST_DATASET_MEMO.items()
+                                if now_ts - v[0] >= 1800]:
+                    del _BACKTEST_DATASET_MEMO[old_key]
+                    _BACKTEST_DATASET_LOCKS.pop(old_key, None)
+                _BACKTEST_DATASET_MEMO[key] = (now_ts, fetched)
         return fetched
 
 def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
@@ -3907,6 +3922,21 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     _t0 = time.time()
     _timings = {}
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    # 0-0) 백테스트(주식 3개 + 연금 ETF 3개)를 맨 처음에 제출한다.
+    #    3년 데이터셋 조회가 콜드 시간의 대부분이라(2026-12-17 라이브
+    #    버킷 백테스트 34초/총 52초), 프리페치·추천 계산 뒤에 시작하면
+    #    그만큼 직렬로 쌓인다. 결과는 각 구간에서 수거하고, 오늘 추천이
+    #    빈 버킷은 버린다(6시간 캐시만 데워진 셈). 구간 시간 표시는
+    #    제출 시점 기준이라 다른 구간과 겹친다(캡션에 명시).
+    _bt_day = str(kst_today())
+    _bt_ex = ThreadPoolExecutor(max_workers=6)
+    _bt_futs = {_bt_ex.submit(_cached_bucket_backtest, _bn,
+                              backtest_cache_key(_bn, _bt_day)): _bn
+                for _bn in ("기술적", "시황", "매크로")}
+    _etf_bt_futs = {_bt_ex.submit(_cached_etf_bucket_backtest, _bn,
+                                  backtest_cache_key(f"ETF-{_bn}", _bt_day)): _bn
+                    for _bn in ("기술적", "시황", "매크로")}
+    _t_bt_submit = _t0
     # 0) 프리페치: 지수·레짐·유니버스(200종목)·버킷 매크로 가격을
     #    이름별 최장 기간 한 번씩, 기간별로 묶어 일괄 다운로드한다.
     #    info(밸류에이션)는 200종목 전부 받지 않고, 1차 점수 상위
@@ -4122,16 +4152,8 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             d = fetched.get(mk)
             if d is not None and not d.empty and "Close" in d.columns:
                 macro_today[lab] = pd.Series(d["Close"]).dropna()
-        # 백테스트(3년 데이터셋 조회가 대부분)를 먼저 백그라운드로
-        # 시작해 오늘 점수 계산과 겹친다. 예전에는 오늘 점수를 다
-        # 계산한 뒤에야 백테스트 조회를 시작해 구간이 직렬로 쌓였다
-        # (2026-12-17 라이브 콜드: 버킷·백테스트 48초/총 65초).
-        _bt_day = str(kst_today())
-        _bt_ex = ThreadPoolExecutor(max_workers=3)
-        _bt_futs = {_bt_ex.submit(_cached_bucket_backtest, _bn,
-                                  backtest_cache_key(_bn, _bt_day)): _bn
-                    for _bn in ("기술적", "시황", "매크로")}
-        _t_bt_submit = time.time()
+        # 백테스트는 브리핑 맨 처음에 이미 제출돼 프리페치·추천 계산과
+        # 병렬로 돌고 있다(위 0-0). 여기서는 오늘 점수만 계산한다.
         _t_today = time.time()
         # 오늘의 버킷별 점수 (최근 120일 윈도우)
         for bucket_name, rule in [
@@ -4178,20 +4200,17 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         # 백테스트 결과 수거. 결과는 최대 6시간 캐시(날짜 키 포함)라
         # 브리핑 1시간 캐시가 만료돼도 대부분 재계산 없이 돌아온다.
         # 오늘 추천이 빈 버킷은 백테스트를 버린다(캐시만 데워진 셈).
-        try:
-            for _fut in as_completed(_bt_futs):
-                _b = _bt_futs[_fut]
-                try:
-                    _bt = _fut.result()
-                except Exception:
-                    _bt = None
-                if _b not in out["buckets"] or out["buckets"][_b]["picks"].empty:
-                    continue
-                if _bt is None:
-                    out["failed"].append(f"{_b} 버킷 백테스트 데이터 부족")
-                out["buckets"][_b]["backtest"] = _bt
-        finally:
-            _bt_ex.shutdown(wait=False)
+        for _fut in as_completed(_bt_futs):
+            _b = _bt_futs[_fut]
+            try:
+                _bt = _fut.result()
+            except Exception:
+                _bt = None
+            if _b not in out["buckets"] or out["buckets"][_b]["picks"].empty:
+                continue
+            if _bt is None:
+                out["failed"].append(f"{_b} 버킷 백테스트 데이터 부족")
+            out["buckets"][_b]["backtest"] = _bt
         _timings["bucket_backtest"] = round(time.time() - _t_bt_submit, 1)
     except Exception:
         out["failed"].append("추천 버킷 계산 실패")
@@ -4199,20 +4218,17 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     _t_stage = time.time()
     # 6) 연금계좌용 국내상장 ETF 버킷 — 주식 추천과 완전히 분리한다.
     #    방법론은 주식 버킷과 동일(기술적/시황/매크로), 유니버스만
-    #    국내상장 ETF 41개(레버리지·인버스 제외)다. 오늘 점수용 240일
-    #    가격은 이 구간에서 병렬 조회해 구간별 소요시간에 ETF가 따로
-    #    보이게 하고, 3년 백테스트는 6시간 캐시 함수가 자체 조회한다.
+    #    국내상장 ETF 41개(레버리지·인버스 제외)다. 오늘 점수용 가격은
+    #    프리페치에서 이미 받아 왔고, 3년 백테스트는 브리핑 맨 처음에
+    #    제출돼 병렬로 돌고 있다(위 0-0).
     out["etf_buckets"] = {}
     out["etf_failed"] = []
     out["etf_asof"] = "기준일 미상"
     try:
         _etf_names = pension_etf_names()
-        _etf_start = pd.Timestamp.now() - pd.Timedelta(days=DAILY_PREFETCH_DAYS)
-        _etf_by_ticker = fetch_many(
-            [pension_etf_meta(n)["티커"] for n in _etf_names], _etf_start)
-        _etf_ohlcv = {n: _etf_by_ticker[pension_etf_meta(n)["티커"]]
+        _etf_ohlcv = {n: fetched[pension_etf_meta(n)["티커"]]
                       for n in _etf_names
-                      if pension_etf_meta(n)["티커"] in _etf_by_ticker}
+                      if pension_etf_meta(n)["티커"] in fetched}
         out["etf_failed"] = [n for n in _etf_names if n not in _etf_ohlcv]
         if _etf_ohlcv:
             out["etf_asof"] = frame_asof_label(_close_frame_from(
@@ -4268,26 +4284,24 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             out["etf_buckets"][bucket_name] = {
                 "rule": rule, "picks": top, "backtest": None,
                 "concentration": etf_concentration_note(top)}
-        _etf_bt_names = [b for b, v in out["etf_buckets"].items()
-                         if not v["picks"].empty]
-        if _etf_bt_names:
-            _bt_day = str(kst_today())
-            with ThreadPoolExecutor(max_workers=3) as ex:
-                _futs = {ex.submit(_cached_etf_bucket_backtest, b,
-                                   backtest_cache_key(f"ETF-{b}", _bt_day)): b
-                         for b in _etf_bt_names}
-                for _fut in as_completed(_futs):
-                    _b = _futs[_fut]
-                    try:
-                        _bt = _fut.result()
-                    except Exception:
-                        _bt = None
-                    if _bt is None:
-                        out["failed"].append(f"연금 ETF {_b} 버킷 백테스트 데이터 부족")
-                    out["etf_buckets"][_b]["backtest"] = _bt
+        # 맨 처음에 제출한 ETF 백테스트 수거. 오늘 추천이 빈 버킷은
+        # 버린다(캐시만 데워진 셈).
+        for _fut in as_completed(_etf_bt_futs):
+            _b = _etf_bt_futs[_fut]
+            try:
+                _bt = _fut.result()
+            except Exception:
+                _bt = None
+            if _b not in out["etf_buckets"] \
+                    or out["etf_buckets"][_b]["picks"].empty:
+                continue
+            if _bt is None:
+                out["failed"].append(f"연금 ETF {_b} 버킷 백테스트 데이터 부족")
+            out["etf_buckets"][_b]["backtest"] = _bt
     except Exception:
         out["failed"].append("연금 ETF 버킷 계산 실패")
     _timings["etf"] = round(time.time() - _t_stage, 1)
+    _bt_ex.shutdown(wait=False)
     out["timings"] = _timings
     out["elapsed_sec"] = round(time.time() - _t0, 1)
     return out
