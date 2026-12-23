@@ -3677,6 +3677,21 @@ def daily_info_coverage(info_by: dict, names) -> dict:
             "naver": sum(1 for r in rows
                          if r and "네이버" in str(r.get("데이터 출처", "")))}
 
+def info_row_usable(row) -> bool:
+    """info 행이 추천 표에 쓸 만한지: Fwd PER·ROE 중 하나라도 실수치.
+    둘 다 비면 조회 실패와 다름없어 캐시·성공으로 세지 않는다."""
+    if not row:
+        return False
+    for key in ("forwardPE", "returnOnEquity"):
+        v = row.get(key)
+        if isinstance(v, (int, float)) and not np.isnan(v):
+            return True
+    return False
+
+def daily_info_retry_names(info_by: dict, names) -> list:
+    """1차 info 조회에서 쓸 만한 값을 못 받은 종목(재시도 대상)."""
+    return [n for n in names if not info_row_usable((info_by or {}).get(n))]
+
 def daily_info_shortlist(prelim_rows, flow_rows=None,
                          per_market=DAILY_INFO_SHORTLIST_PER_MARKET,
                          flow_per_market=10) -> list:
@@ -3702,12 +3717,31 @@ def daily_info_shortlist(prelim_rows, flow_rows=None,
             out.append(name)
     return out
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
+# info 캐시는 성공(쓸 만한 Fwd PER/ROE)한 행만 6시간 보관한다.
+# st.cache_data는 실패(None)까지 6시간 캐시해, 야후가 잠깐 막힌
+# 순간 조회하면 미국 종목 Fwd PER·ROE가 6시간 내내 빈칸으로
+# 굳는 문제가 있었다(2026-12-18 라이브 info 30/60, 미국 전멸).
+# 실패는 캐시하지 않아 다음 브리핑에서 다시 시도한다.
+_DAILY_INFO_CACHE = {}
+_DAILY_INFO_CACHE_LOCK = threading.Lock()
+DAILY_INFO_CACHE_TTL_SEC = 6 * 3600
+
 def _fetch_daily_info(name):
-    """추천 점수용 밸류에이션 info 1종목. 가격 조회와 독립이라
-    프리페치 풀에서 가격과 동시에 돌린다. Fwd PER·ROE·배당은
-    천천히 변하므로 6시간 캐시해 데일리 재조회 때 다시 받지 않는다
-    (화면 캡션에 캐시 기준 명시). 조회 대상은 1차 상위 후보만이다."""
+    """추천 점수용 밸류에이션 info 1종목(성공 행만 6시간 캐시).
+    조회 대상은 1차 상위 후보만이다."""
+    now = time.time()
+    with _DAILY_INFO_CACHE_LOCK:
+        hit = _DAILY_INFO_CACHE.get(name)
+        if hit and now - hit[0] < DAILY_INFO_CACHE_TTL_SEC:
+            return dict(hit[1])
+    row = _fetch_daily_info_once(name)
+    if info_row_usable(row):
+        with _DAILY_INFO_CACHE_LOCK:
+            _DAILY_INFO_CACHE[name] = (now, dict(row))
+    return row
+
+def _fetch_daily_info_once(name):
+    """info 1종목 실조회 1회(Yahoo, 한국 종목은 네이버 결측 보완)."""
     row = None
     try:
         info = yf.Ticker(get_yf_ticker(name)).info or {}
@@ -3753,6 +3787,9 @@ def _fetch_daily_info(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v13-info-retry: info 성공 행만 6시간 캐시(실패 미캐시),
+#   info 워커 8->4 + 실패 종목 워커 2개 재시도, 실패/복구 캡션.
+#   2026-12-18 라이브 미국 info 전멸(30/60) 대응. 산식 동일.
 # v12-yahoo-throttle: 야후 일괄 청크 25->50, 일괄 동시 호출 전역
 #   최대 3개(세마포어), 프리페치 워커 16->4·info 워커 16->8.
 #   v11에서 병렬을 늘리자 가격 구간이 7초->33초로 포화된 데 대한
@@ -3763,7 +3800,7 @@ def _fetch_daily_info(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v12-yahoo-throttle"
+BACKTEST_CACHE_VERSION = "v13-info-retry"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -4092,7 +4129,11 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         _shortlist = daily_info_shortlist(_prelim_rows, _flow_rows)
         _t_info = time.time()
         if _shortlist:
-            with ThreadPoolExecutor(max_workers=8) as ex:
+            # info 워커 8개가 백테스트 일괄 다운로드와 겹치면 야후가
+            # 빈 응답을 주는 정황(2026-12-18 미국 info 전멸)이라
+            # 1차는 4개로 줄이고, 실패 종목만 잠시 쉬었다가 워커
+            # 2개로 한 번 더 시도한다. 전부 성공하면 재시도 없음.
+            with ThreadPoolExecutor(max_workers=4) as ex:
                 _ifuts = {ex.submit(_fetch_daily_info, n): n
                           for n in _shortlist}
                 for _fut in as_completed(_ifuts):
@@ -4100,6 +4141,23 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                         info_by[_ifuts[_fut]] = _fut.result()
                     except Exception:
                         info_by[_ifuts[_fut]] = None
+            _retry = daily_info_retry_names(info_by, _shortlist)
+            out["info_retried"] = len(_retry)
+            out["info_recovered"] = 0
+            if _retry:
+                time.sleep(2)
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    _rfuts = {ex.submit(_fetch_daily_info, n): n
+                              for n in _retry}
+                    for _fut in as_completed(_rfuts):
+                        try:
+                            _row = _fut.result()
+                        except Exception:
+                            _row = None
+                        if info_row_usable(_row):
+                            info_by[_rfuts[_fut]] = _row
+                            out["info_recovered"] += 1
+            out["info_failed"] = daily_info_retry_names(info_by, _shortlist)
         _timings["info"] = round(time.time() - _t_info, 1)
         out["info_coverage"] = daily_info_coverage(info_by, _shortlist)
         out["info_shortlist_n"] = len(_shortlist)
@@ -6568,6 +6626,12 @@ with tab9:
                    + (lambda c: (f"info(1차 상위 후보) 성공 {c['ok']}/{c['total']}"
                                  f"(Fwd PER {c['fwd_per']}·ROE {c['roe']}"
                                  + (f"·네이버 보완 {c['naver']}" if c["naver"] else "")
+                                 + (f"·실패 재시도 {brief.get('info_retried', 0)}종목"
+                                    f" 중 {brief.get('info_recovered', 0)}종목 복구"
+                                    if brief.get("info_retried") else "")
+                                 + (f"·최종 실패 {len(brief['info_failed'])}종목"
+                                    f"({', '.join(brief['info_failed'][:5])})"
+                                    if brief.get("info_failed") else "")
                                  + ") · ") if c else "")(brief.get("info_coverage"))
                    + f"야후 일괄 조회 청크 {YAHOO_BULK_CHUNK_SIZE}개·동시 최대 "
                    + f"{YAHOO_BULK_MAX_CONCURRENT}개 제한 · "
