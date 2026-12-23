@@ -320,7 +320,10 @@ LOG_TOGGLE_KEYS = [
     "t1_price_log", "t2_multi_log", "t2_abs_log", "t3_price_log",
     "t3_scatter_log", "t4_cum_log", "t4_frontier_log", "t5_price_log",
     "t7_index_log", "t8_etf_log",
-    "t9_bt_log_0", "t9_bt_log_1", "t9_bt_log_2",
+    # 전략 백테스트(추천종목 탭 5개)·연금 ETF 백테스트(데일리 3개) 토글
+    "t_picks_bt_0_log", "t_picks_bt_1_log", "t_picks_bt_2_log",
+    "t_picks_bt_3_log", "t_picks_bt_4_log",
+    "t9_etf_bt_0_log", "t9_etf_bt_1_log", "t9_etf_bt_2_log",
 ]
 
 def log_scale_eligible(values):
@@ -2063,8 +2066,120 @@ def bucket_macro_score(close: pd.Series, macro_series: dict,
         cautions.append(f"매크로 방향이 종목에 불리함(기대 {total_expected:.1f}%p)")
     return score, reasons, cautions, contribs
 
+def bucket_rs_score(close: pd.Series, bench_close: pd.Series) -> tuple:
+    """상대강도 전략 점수 0~100 + 근거/주의 (2주~1달 horizon).
+
+    지수 대비 초과수익이 이어지는 종목은 단기 추세가 강하다는 뜻이다.
+    - 1개월 지수 대비 초과수익 40점(-5%p→0점, +10%p→40점)
+    - 3개월 지수 대비 초과수익 30점(-10%p→0점, +20%p→30점)
+    - 최근 120일 고점 근접도 30점(고점 대비 -20%→0점, 고점→30점)
+    벤치마크는 시장 지수(미국 S&P500, 한국 KOSPI)다. 가격만 쓰므로
+    과거 시점 데이터로 그대로 백테스트할 수 있다."""
+    if close is None or bench_close is None:
+        return 0.0, [], ["데이터 부족(65일 미만)"]
+    s = (close.to_numpy(dtype=float) if isinstance(close, pd.Series)
+         else np.asarray(close, dtype=float))
+    b = (bench_close.to_numpy(dtype=float)
+         if isinstance(bench_close, pd.Series)
+         else np.asarray(bench_close, dtype=float))
+    s, b = s[~np.isnan(s)], b[~np.isnan(b)]
+    if len(s) < 65 or len(b) < 65:
+        return 0.0, [], ["데이터 부족(65일 미만)"]
+    reasons, cautions = [], []
+    score = 0.0
+    def _excess(days):
+        if len(s) <= days or len(b) <= days:
+            return np.nan
+        return float((s[-1] / s[-days - 1] - 1)
+                     - (b[-1] / b[-days - 1] - 1))
+    e1, e3 = _excess(21), _excess(63)
+    if not np.isnan(e1):
+        score += float(np.clip((e1 + 0.05) / 0.15, 0, 1)) * 40
+        if e1 >= 0.03:
+            reasons.append(f"1개월 지수 대비 +{e1*100:.1f}%p 초과")
+        elif e1 <= -0.03:
+            cautions.append(f"1개월 지수 대비 {e1*100:.1f}%p 부진")
+    if not np.isnan(e3):
+        score += float(np.clip((e3 + 0.10) / 0.30, 0, 1)) * 30
+        if e3 >= 0.10:
+            reasons.append(f"3개월 지수 대비 +{e3*100:.1f}%p 초과")
+    high120 = float(s[-120:].max())
+    prox = float(s[-1] / high120) if high120 > 0 else np.nan
+    if not np.isnan(prox):
+        score += float(np.clip((prox - 0.80) / 0.20, 0, 1)) * 30
+        if prox >= 0.97:
+            reasons.append("120일 고점 근접(신고가권)")
+        elif prox <= 0.80:
+            cautions.append(f"120일 고점 대비 {(prox-1)*100:.0f}% 아래")
+    return float(np.clip(score, 0, 100)), reasons, cautions
+
+def bucket_rebound_score(close: pd.Series) -> tuple:
+    """낙폭과대 반등 전략 점수 0~100 + 근거/주의 (2주~1달 horizon).
+
+    한 달간 과하게 빠졌다가 단기 반등 신호가 나오는 종목을 고른다.
+    - 1개월 낙폭 35점(-12% 부근이 최고, -30% 이하·0% 부근은 낮음)
+    - 최근 5일 반등 25점(-2%→0점, +8%→25점)
+    - RSI 25점(25~45 과매도 회복 구간이 최고, 55 초과는 이미 반등)
+    - 20일 이평 괴리 15점(-8~-1% 구간이 최고)
+    3개월 -40% 이하 추세 붕괴 종목은 점수를 0.6배로 깎는다
+    (떨어지는 칼날 방지). 가격만 쓰므로 백테스트 가능하다."""
+    if close is None:
+        return 0.0, [], ["데이터 부족(65일 미만)"]
+    s = (close.to_numpy(dtype=float) if isinstance(close, pd.Series)
+         else np.asarray(close, dtype=float))
+    s = s[~np.isnan(s)]
+    if len(s) < 65:
+        return 0.0, [], ["데이터 부족(65일 미만)"]
+    reasons, cautions = [], []
+    def _ret(days):
+        return float(s[-1] / s[-days - 1] - 1) if len(s) > days else np.nan
+    r1, r5, r3 = _ret(21), _ret(5), _ret(63)
+    score = 0.0
+    if not np.isnan(r1):
+        score += float(np.clip(1 - abs(r1 + 0.12) / 0.18, 0, 1)) * 35
+        if -0.25 <= r1 <= -0.05:
+            reasons.append(f"1개월 {r1*100:.1f}% 낙폭(과매도 후보)")
+        elif r1 > -0.02:
+            cautions.append("최근 낙폭이 작아 반등 여지 제한적")
+        elif r1 < -0.30:
+            cautions.append(f"1개월 {r1*100:.1f}% 급락 중 — 추가 하락 주의")
+    if not np.isnan(r5):
+        score += float(np.clip((r5 + 0.02) / 0.10, 0, 1)) * 25
+        if r5 >= 0.03:
+            reasons.append(f"최근 5일 +{r5*100:.1f}% 반등 시작")
+    rsi = rsi_value(s)
+    if not np.isnan(rsi):
+        if 25 <= rsi <= 45:
+            score += 25; reasons.append(f"RSI {rsi:.0f} 과매도 회복 구간")
+        elif rsi < 25:
+            score += 10; cautions.append(f"RSI {rsi:.0f} 과매도 지속 중")
+        elif rsi <= 55:
+            score += 15
+        else:
+            score += 5; cautions.append(f"RSI {rsi:.0f} 이미 반등한 구간")
+    ma20 = float(s[-20:].mean())
+    gap = float(s[-1] / ma20 - 1) if ma20 > 0 else np.nan
+    if not np.isnan(gap):
+        if -0.08 <= gap <= -0.01:
+            score += 15; reasons.append(f"20일 이평 대비 {gap*100:.1f}% 아래")
+        elif gap > 0:
+            score += 8
+        elif gap < -0.12:
+            score += 5; cautions.append(f"20일 이평 대비 {gap*100:.0f}% 괴리 큼")
+        else:
+            score += 10
+    if not np.isnan(r5) and r5 <= 0:
+        # 낙폭만 크고 반등 신호가 없으면 아직 떨어지는 중이다.
+        score *= 0.7
+        cautions.append("최근 5일 반등 신호 없음 — 감점 적용")
+    if not np.isnan(r3) and r3 <= -0.40:
+        score *= 0.6
+        cautions.append(f"3개월 {r3*100:.0f}% 추세 붕괴 가능 — 감점 적용")
+    return float(np.clip(score, 0, 100)), reasons, cautions
+
 def _bucket_score_window(bucket: str, window: pd.DataFrame,
-                         macro_window: dict, regime_score) -> tuple:
+                         macro_window: dict, regime_score,
+                         bench_window=None) -> tuple:
     """백테스트용: 한 종목의 OHLCV 윈도우(최소 65일)에서 버킷 점수.
     window에 Volume이 없으면 수급 버킷은 종가만으로 0점에 가깝게 나온다."""
     if window is None or window.empty or len(window) < 65 or "Close" not in window.columns:
@@ -2090,6 +2205,10 @@ def _bucket_score_window(bucket: str, window: pd.DataFrame,
         score, reasons, cautions, _ = bucket_macro_score(
             close, macro_window, {"미국 10년물 금리": "diff"})
         return score, reasons, cautions
+    if bucket == "상대강도":
+        return bucket_rs_score(close, bench_window)
+    if bucket == "낙폭과대 반등":
+        return bucket_rebound_score(close)
     return 0.0, [], ["알 수 없는 버킷"]
 
 # 백테스트 상세보기용 규칙 설명. 점수 산식은 위 bucket_*_score 함수와
@@ -2109,7 +2228,60 @@ BUCKET_RULE_DETAIL = {
                "반도체 SOX) 변화에 각각 단변량 회귀해 베타를 구하고, R²≥0.05인 "
                "매크로만 남긴다. 기대 수익률 = Σ 베타 × 최근 20일 매크로 변화(%p), "
                "점수 = 50 + 5 × 기대 수익률(-10%p→0점, +10%p→100점)."),
+    "상대강도": ("점수 100점 = 1개월 지수 대비 초과수익 40점(-5%p→0점, +10%p→40점) + "
+               "3개월 초과수익 30점(-10%p→0점, +20%p→30점) + 최근 120일 고점 "
+               "근접도 30점(고점 대비 -20%→0점, 고점→30점). 벤치마크 지수는 "
+               "미국 종목 S&P500, 한국 종목 KOSPI다. 오늘 추천과 백테스트 모두 "
+               "같은 시장 지수를 쓴다."),
+    "낙폭과대 반등": ("점수 100점 = 1개월 낙폭 35점(-12% 부근 최고, -30% 이하·0% 부근은 "
+                   "낮음) + 최근 5일 반등 25점(-2%→0점, +8%→25점) + RSI 25점"
+                   "(25~45 과매도 회복 구간 최고, 55 초과 5점) + 20일 이평 괴리 "
+                   "15점(-8~-1% 구간 최고). 3개월 수익률 -40% 이하이면 추세 붕괴 "
+                   "가능성으로 총점을 0.6배로 깎는다."),
 }
+
+# 추천종목 전략 정의 (2026-12-23 개편): horizon은 앞으로 2주~1달.
+# 전략을 추가·변경·삭제하면 STRATEGY_HISTORY에 기록을 남기고,
+# 전략 수는 최소 5개를 유지한다(사용자 지시). 연금 ETF는 별도 섹션이라
+# 기존 3개 방법론(기술적/시황/매크로)을 유지한다.
+STRATEGY_DEFS = [
+    {"이름": "기술적",
+     "규칙": "2~4주 추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점.",
+     "한계": "추세가 꺾이는 국면에서는 고점 매수가 될 수 있다."},
+    {"이름": "시황",
+     "규칙": "현재 레짐(Risk-On/Off)에 맞는 수급 종목. CMF·MFI·거래량 급증·OBV + 레짐 적합. 한국 종목은 네이버 실수급으로 교차확인한다.",
+     "한계": "수급은 가격·거래량 프록시라 실제 투자자 매매와 다를 수 있다(한국 추천은 실수급 대조 제공)."},
+    {"이름": "매크로",
+     "규칙": "종목의 매크로 민감도(베타) × 최근 20일 매크로 방향이 맞는 종목.",
+     "한계": "과거 베타가 앞으로도 유지된다는 보장이 없고, 매크로 방향이 바뀌면 불리해진다."},
+    {"이름": "상대강도",
+     "규칙": "지수(S&P500/KOSPI) 대비 1·3개월 초과수익과 120일 고점 근접도로 고른다.",
+     "한계": "이미 많이 오른 종목이 뽑혀 단기 과열·되돌림에 취약할 수 있다."},
+    {"이름": "낙폭과대 반등",
+     "규칙": "1개월 과낙폭 후 5일 반등·RSI 회복 신호가 나오는 종목을 고른다. 3개월 -40% 이하 추세 붕괴 종목은 감점한다.",
+     "한계": "하락 이유가 실적·악재이면 반등 없이 더 빠질 수 있다(떨어지는 칼날)."},
+]
+STRATEGY_NAMES = [d["이름"] for d in STRATEGY_DEFS]
+STRATEGY_HORIZON = "앞으로 2주~1달"
+
+# 전략 변경 히스토리: 전략을 바꿀 때마다 맨 위에 한 줄 추가한다.
+# (날짜, 전략, 변경 내용, 이유)
+STRATEGY_HISTORY = [
+    {"날짜": "2026-12-23", "전략": "전체",
+     "변경 내용": "전략 3개(기술적/시황/매크로) → 5개로 확대(상대강도·낙폭과대 반등 신설), "
+                 "선정 horizon을 앞으로 2주~1달로 명시, 백테스트 리밸런싱을 월말 → "
+                 "2주 간격(10거래일)으로 변경, 추천종목 전용 탭 신설·데일리 탭 추천 간추림",
+     "이유": "사용자 지시: 데일리 추천 간추림, 2주~1달 유망 종목 선정, 전략 최소 5개 유지, "
+            "변경 히스토리 기록. 밸류에이션 전략은 현재 시점 정보로 과거를 백테스트할 수 "
+            "없어 제외하고 가격·수급·매크로만으로 검증 가능한 전략으로 구성"},
+    {"날짜": "2026-12-17", "전략": "전체",
+     "변경 내용": "추천 유니버스를 국내·해외 시총 상위 각 100종목으로 확대(기존 각 15종목)",
+     "이유": "사용자 지시. 현재 유니버스를 과거에 적용하는 생존 편향이 커져 캡션 강화"},
+    {"날짜": "2026-12-11", "전략": "기술적/시황/매크로",
+     "변경 내용": "전략 버킷 3개 신설(기술적 모멘텀, 시황·수급+레짐 적합, 매크로 베타), "
+                 "월말 리밸런싱·동일비중 상위 5종목·3년 백테스트 도입",
+     "이유": "추천을 뭉뚱그리지 않고 전략별 근거와 백테스트를 함께 보여주기 위함"},
+]
 
 def _macro_scores_matrix(frames, names, window_end, macro_window,
                          transforms=None) -> dict:
@@ -2202,11 +2374,17 @@ def _macro_scores_matrix(frames, names, window_end, macro_window,
 def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
                     regime_scores: pd.Series | None = None,
                     benchmark: pd.Series | None = None,
-                    n: int = 5, years: int = 3) -> dict | None:
-    """버킷 규칙 백테스트 (시뮬레이션). 월말 리밸런싱, 동일 비중, 상위 n종목.
+                    n: int = 5, years: int = 3,
+                    rebalance: str = "monthly",
+                    bench_by_name: dict | None = None) -> dict | None:
+    """버킷 규칙 백테스트 (시뮬레이션). 동일 비중, 상위 n종목.
 
-    - 각 월말, 그날까지의 데이터만으로 버킷 점수를 계산해 상위 n종목을 골라
-      다음 달 말까지 동일 비중으로 보유한다 (미래 데이터 사용 금지).
+    - rebalance="biweekly"면 2주 간격(10거래일, 주식 전략의 2주~1달
+      horizon에 맞춤), "monthly"면 월말(연금 ETF) 리밸런싱이다.
+    - 각 리밸런싱일, 그날까지의 데이터만으로 버킷 점수를 계산해 상위
+      n종목을 골라 다음 리밸런싱일까지 동일 비중으로 보유한다
+      (미래 데이터 사용 금지).
+    - bench_by_name은 상대강도 전략용 종목별 시장 지수 시리즈다.
     - 비용·세금·슬리피지는 미반영, 생존 편향 있음(현재 유니버스 기준).
     - 반환: {"start","end","months","stats","equity"(정규화 100),
       "benchmark_equity", "holdings_last", "detail", "monthly_detail",
@@ -2234,12 +2412,25 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
     prices = prices.loc[prices.index >= start]
     if len(prices) < 252:
         return None
-    # 월말 리밸런싱 날짜 (마지막 달은 제외 — 보유 기간이 없음)
-    try:
-        month_ends = prices.resample("ME").last().index
-    except ValueError:  # 구버전 pandas는 "ME"를 모른다
-        month_ends = prices.resample("M").last().index
-    if len(month_ends) < 7:
+    # 리밸런싱 날짜 쌍 (선정일, 다음 선정일). 마지막 구간은 보유 기간이
+    # 없어 제외한다. 2주 간격은 거래일 10일 그리드라 달력 주와 정확히
+    # 같지는 않지만 horizon(2주~1달) 검증에는 이 간격이 맞다.
+    if rebalance == "biweekly":
+        _pos = list(range(0, len(prices) - 10, 10))
+        rebalance_pairs = [(prices.index[i], prices.index[i + 10])
+                           for i in _pos]
+        rebalance_label = "2주 간격(10거래일) 리밸런싱"
+        period_label = "2주"
+    else:
+        try:
+            month_ends = prices.resample("ME").last().index
+        except ValueError:  # 구버전 pandas는 "ME"를 모른다
+            month_ends = prices.resample("M").last().index
+        rebalance_pairs = [(month_ends[i], month_ends[i + 1])
+                           for i in range(len(month_ends) - 1)]
+        rebalance_label = "월말 리밸런싱"
+        period_label = "월"
+    if len(rebalance_pairs) < 6:
         return None
     rets = prices.pct_change()
     bench_s = None
@@ -2267,7 +2458,7 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
     frames = {k: ohlcv[k].sort_index() for k in names}
     macro_frames = {lab: pd.Series(s).sort_index()
                     for lab, s in (macro or {}).items()}
-    for i, rdate in enumerate(month_ends[:-1]):
+    for i, (rdate, nxt) in enumerate(rebalance_pairs):
         window_end = rdate
         mw = {}
         if bucket == "매크로":
@@ -2288,12 +2479,19 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
             for k in names:
                 f = frames[k]
                 pos = f.index.searchsorted(window_end, side="right")
-                w = f.iloc[max(0, pos - 252):pos]
-                sc, _, _ = _bucket_score_window(bucket, w, mw, rs)
+                # 오늘 점수 윈도우(최근 120일)와 같은 구간으로 계산한다.
+                # 예전 252일 윈도우는 오늘 점수와 구간이 달라 같은 규칙이
+                # 아니었고, 2주 간격(기간 약 78개)에서는 계산량도 컸다.
+                w = f.iloc[max(0, pos - 120):pos]
+                bw = None
+                if bench_by_name and k in bench_by_name:
+                    bs = bench_by_name[k]
+                    bpos = bs.index.searchsorted(window_end, side="right")
+                    bw = bs.iloc[max(0, bpos - 120):bpos]
+                sc, _, _ = _bucket_score_window(bucket, w, mw, rs, bw)
                 scores[k] = sc
         top = sorted(scores, key=scores.get, reverse=True)[:n]
         holdings_last = top
-        nxt = month_ends[i + 1]
         seg = rets.loc[(rets.index > window_end) & (rets.index <= nxt), top]
         if seg.empty:
             continue
@@ -2362,6 +2560,10 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
     stats["월간 승률(%)"] = wins / len(period_rets) * 100 if period_rets else np.nan
     stats["월 수"] = len(period_rets)
     stats["승리 개월"] = wins
+    # 기간 단위 표기(2주/월). 기존 키는 호환용으로 남긴다.
+    stats["기간 승률(%)"] = stats["월간 승률(%)"]
+    stats["기간 수"] = len(period_rets)
+    stats["승리 기간"] = wins
     if bench_s is not None:
         stats["벤치마크 누적 수익률"] = bench_cum / 100.0 - 1
         stats["초과 누적(%p)"] = (total - (bench_cum / 100.0 - 1)) * 100
@@ -2379,6 +2581,8 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
             "detail": pd.DataFrame(detail_rows),
             "monthly_detail": pd.DataFrame(monthly_rows),
             "universe": sorted(closes), "n_holdings": n,
+            "rebalance": rebalance, "rebalance_label": rebalance_label,
+            "period_label": period_label,
             "first_rebalance": str(first_rdate.date()) if first_rdate is not None else None}
 
 def dividend_yield_pct(info: dict):
@@ -2898,6 +3102,7 @@ def valuation_row_from_naver(name, integration, finance=None,
         "매출성장률(%)": rev_growth,
         "배당수익률(%)": div,
         "시총(10억$)": mcap_usd_bn,
+        "시가총액(원)": mcap_krw,
         "대상여부": "대상" if is_target else "피어",
         "데이터 출처": "네이버 금융",
     }
@@ -3849,6 +4054,9 @@ def daily_prefetch_plan():
         _need(_fetch_name, 30)
     for _tk, _nm in SECTOR_THEME_ETFS:
         _need(_tk, 30)
+    # 상대강도 전략: 시장 지수(S&P500/KOSPI) 1·3개월 초과수익 계산용
+    _need("^GSPC", DAILY_PREFETCH_DAYS)
+    _need("^KS11", DAILY_PREFETCH_DAYS)
     for _, macro_key, _, _ in REGIME_FACTORS:
         if macro_key != "구리/금":
             _need(macro_key, DAILY_REGIME_DAYS)
@@ -3946,7 +4154,10 @@ def merge_daily_info_row(yahoo_row, naver_row):
                ("dividendYield", "배당수익률(%)"),
                ("priceToBook", "PBR"),
                ("priceToSalesTrailing12Months", "PSR"),
-               ("revenueGrowth", "매출성장률(%)")]
+               ("revenueGrowth", "매출성장률(%)"),
+               # 국내 시총 카드 조회 실패 대응: 야후 marketCap이 비면
+               # 네이버 시총(원)으로 채운다.
+               ("marketCap", "시가총액(원)")]
     filled = False
     for dst, src in mapping:
         cur, val = row.get(dst), naver_row.get(src)
@@ -4021,16 +4232,20 @@ _DAILY_INFO_CACHE = {}
 _DAILY_INFO_CACHE_LOCK = threading.Lock()
 DAILY_INFO_CACHE_TTL_SEC = 6 * 3600
 
-def _fetch_daily_info(name):
+def _fetch_daily_info(name, need_mcap=False):
     """추천 점수용 밸류에이션 info 1종목(성공 행만 6시간 캐시).
-    조회 대상은 1차 상위 후보만이다."""
+    조회 대상은 1차 상위 후보만이다. need_mcap이면 캐시 행에 시총이
+    없을 때 다시 조회한다 — 시총 없이 캐시된 행을 그대로 돌려주면
+    시총 카드가 6시간 내내 조회 실패로 굳는다(2026-12-23 국내 4종목)."""
     now = time.time()
     with _DAILY_INFO_CACHE_LOCK:
         hit = _DAILY_INFO_CACHE.get(name)
         if hit and now - hit[0] < DAILY_INFO_CACHE_TTL_SEC:
-            return dict(hit[1])
+            _cached = dict(hit[1])
+            if not need_mcap or _cached.get("marketCap"):
+                return _cached
     row = _fetch_daily_info_once(name)
-    if info_row_usable(row):
+    if info_row_usable(row) or (row and row.get("marketCap")):
         with _DAILY_INFO_CACHE_LOCK:
             _DAILY_INFO_CACHE[name] = (now, dict(row))
     return row
@@ -4050,7 +4265,8 @@ def _fetch_daily_info_once(name):
         v = (r or {}).get(key)
         return not (isinstance(v, (int, float)) and not np.isnan(v))
     code = kr_stock_code(name)
-    if code and (_missing(row, "forwardPE") or _missing(row, "returnOnEquity")):
+    if code and (_missing(row, "forwardPE") or _missing(row, "returnOnEquity")
+                 or _missing(row, "marketCap")):
         try:
             integration = _naver_get_json(
                 f"https://m.stock.naver.com/api/stock/{code}/integration")
@@ -4082,6 +4298,10 @@ def _fetch_daily_info_once(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v15-strategy-tab: 추천종목 탭 신설 + 전략 5개(상대강도·낙폭과대 반등
+#   추가), 주식 백테스트 월말 -> 2주 간격 리밸런싱, 점수 윈도우 252일
+#   -> 오늘 점수와 같은 120일, 데일리 추천 간추림, 시총 네이버 보완.
+#   백테스트 수치가 이전과 달라지는 것은 이 변경 때문이다.
 # v14-daily-cards: 데일리 상단 카드 개편(글로벌 마감·시가총액 상위·
 #   美 섹터·테마 ETF 바) + 카드 데이터 포함으로 브리핑 캐시 무효화.
 #   백테스트 산식은 동일하다.
@@ -4098,7 +4318,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v14-daily-cards"
+BACKTEST_CACHE_VERSION = "v15-strategy-tab"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -4158,7 +4378,8 @@ def _shared_backtest_dataset(names, start):
                 _BACKTEST_DATASET_MEMO[key] = (now_ts, fetched)
         return fetched
 
-def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
+def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers,
+                         rebalance="monthly", bench_fetch_by_name=None):
     """버킷 백테스트 공통 실행부 (주식·연금 ETF 공용).
 
     universe는 화면 표시명 목록, fetch_map은 표시명 -> fetch_data 이름
@@ -4203,7 +4424,15 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
                 factor_series["구리선물/금선물 비율"] = (ratio, +1, 0.9)
         hist = regime_history_series(factor_series)
         regime_hist = hist if hist is not None and not hist.empty else None
-    bt = bucket_backtest(ohlcv, macro, bucket_name, regime_hist, bench, 5, 3)
+    bench_by_name = None
+    if bench_fetch_by_name:
+        bench_by_name = {}
+        for _nm, _tk in bench_fetch_by_name.items():
+            _d = fetched.get(_tk)
+            if _d is not None and not _d.empty and "Close" in _d.columns:
+                bench_by_name[_nm] = pd.Series(_d["Close"]).dropna().sort_index()
+    bt = bucket_backtest(ohlcv, macro, bucket_name, regime_hist, bench, 5, 3,
+                         rebalance=rebalance, bench_by_name=bench_by_name)
     if bt is not None:
         bt["regime_applied"] = regime_hist is not None
     if bt is None:
@@ -4213,12 +4442,18 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers):
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _cached_bucket_backtest(bucket_name, day_key):
-    """주식 버킷 백테스트 1개, 최대 6시간 캐시 (키에 날짜 포함).
-    벤치마크는 S&P500 50% + KOSPI 50%. 캐시가 살아 있는 동안은 이
+    """주식 전략 백테스트 1개, 최대 6시간 캐시 (키에 날짜 포함).
+    2주 간격 리밸런싱, 벤치마크는 S&P500 50% + KOSPI 50%. 캐시가 살아 있는 동안은 이
     함수가 실행되지 않아 데일리 프리페치는 200일치만 받으면 된다."""
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    # 주식 전략 horizon(2주~1달)에 맞춰 2주 간격 리밸런싱으로 검증한다.
+    # 상대강도 전략은 종목 시장 지수(미국 S&P500, 한국 KOSPI)를 쓴다.
+    _bench_map = {n: ("^GSPC" if n in DAILY_UNIVERSE_US else "^KS11")
+                  for n in universe}
     bt = _run_bucket_backtest(bucket_name, universe,
-                              {n: n for n in universe}, ["^GSPC", "^KS11"])
+                              {n: n for n in universe}, ["^GSPC", "^KS11"],
+                              rebalance="biweekly",
+                              bench_fetch_by_name=_bench_map)
     bt["cache_day"] = day_key
     return bt
 
@@ -4280,10 +4515,10 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     #    빈 버킷은 버린다(6시간 캐시만 데워진 셈). 구간 시간 표시는
     #    제출 시점 기준이라 다른 구간과 겹친다(캡션에 명시).
     _bt_day = str(kst_today())
-    _bt_ex = ThreadPoolExecutor(max_workers=6)
+    _bt_ex = ThreadPoolExecutor(max_workers=8)
     _bt_futs = {_bt_ex.submit(_cached_bucket_backtest, _bn,
                               backtest_cache_key(_bn, _bt_day)): _bn
-                for _bn in ("기술적", "시황", "매크로")}
+                for _bn in STRATEGY_NAMES}
     _etf_bt_futs = {_bt_ex.submit(_cached_etf_bucket_backtest, _bn,
                                   backtest_cache_key(f"ETF-{_bn}", _bt_day)): _bn
                     for _bn in ("기술적", "시황", "매크로")}
@@ -4539,7 +4774,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                               if not (info_by.get(n) or {}).get("marketCap")]
                 if _mcap_need:
                     with ThreadPoolExecutor(max_workers=4) as ex:
-                        _mfuts = {ex.submit(_fetch_daily_info, n): n
+                        _mfuts = {ex.submit(_fetch_daily_info, n, True): n
                                   for n in _mcap_need}
                         for _fut in as_completed(_mfuts):
                             try:
@@ -4585,11 +4820,16 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         # 백테스트는 브리핑 맨 처음에 이미 제출돼 프리페치·추천 계산과
         # 병렬로 돌고 있다(위 0-0). 여기서는 오늘 점수만 계산한다.
         _t_today = time.time()
-        # 오늘의 버킷별 점수 (최근 120일 윈도우)
-        for bucket_name, rule in [
-                ("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
-                ("시황", "현재 레짐(Risk-On/Off)에 맞는 수급 종목. CMF·MFI·거래량 급증·OBV + 레짐 적합."),
-                ("매크로", "종목의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 종목.")]:
+        # 상대강도 전략용 시장 지수 종가 (프리페치 재사용)
+        bench_today = {}
+        for _mkt, _tk in (("미국", "^GSPC"), ("한국", "^KS11")):
+            _bd = fetched.get(_tk)
+            bench_today[_mkt] = (pd.Series(_bd["Close"]).dropna()
+                                 if _bd is not None and not _bd.empty
+                                 and "Close" in _bd.columns else None)
+        # 오늘의 전략별 점수 (최근 120일 윈도우, horizon 2주~1달)
+        for _sdef in STRATEGY_DEFS:
+            bucket_name, rule = _sdef["이름"], _sdef["규칙"]
             rows = []
             for name in universe:
                 if name not in prices.columns:
@@ -4606,6 +4846,12 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                     if m is None:
                         continue
                     sc, rs, cs = bucket_flow_score(m, out["regime_score"])
+                elif bucket_name == "상대강도":
+                    _mkt = "미국" if name in DAILY_UNIVERSE_US else "한국"
+                    sc, rs, cs = bucket_rs_score(win["Close"],
+                                                 bench_today.get(_mkt))
+                elif bucket_name == "낙폭과대 반등":
+                    sc, rs, cs = bucket_rebound_score(win["Close"])
                 else:
                     sc, rs, cs, _ = bucket_macro_score(
                         win["Close"], macro_today, {"미국 10년물 금리": "diff"})
@@ -4621,9 +4867,11 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                                                "backtest": None}
                 continue
             bdf = bdf.sort_values("버킷 점수", ascending=False).reset_index(drop=True)
+            # 추천종목 탭에서 시장별 상위 5개씩 보여준다(데일리 탭은
+            # 전략별 1위만 간추려 표시).
             top = pd.concat([
-                daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "미국", 3),
-                daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "한국", 3),
+                daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "미국", 5),
+                daily_top_picks(bdf.assign(**{"데일리 점수": bdf["버킷 점수"]}), "한국", 5),
             ], ignore_index=True) if not bdf.empty else pd.DataFrame()
             out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": None}
         _timings["bucket_today"] = round(time.time() - _t_today, 1)
@@ -4809,10 +5057,12 @@ def chatbot_intent(question, stock_names=None) -> dict:
             stock = name
             break
     bucket = None
-    for b in ("기술적", "시황", "매크로"):
+    for b in ("기술적", "시황", "매크로", "상대강도", "낙폭과대 반등"):
         if b in q:
             bucket = b
             break
+    if bucket is None and ("낙폭" in q or "반등" in q):
+        bucket = "낙폭과대 반등"
     if any(k in q for k in ("내일", "오를까", "내릴까", "전망", "예측",
                             "사도 돼", "사야", "팔아야", "목표가")):
         # 미래 예측·매매 판단은 데이터로 답할 수 없다. 현재 데이터 답변으로
@@ -5015,34 +5265,38 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
                 lines.append("- 추천 종목을 계산하지 못했어요.")
             else:
                 lines += [_chat_pick_line(r) for _, r in dfp.iterrows()]
-        lines.append("\n버킷별로 보려면 \"기술적 버킷 추천 왜 뽑혔어?\"처럼 "
-                     "물어보세요.")
+        lines.append("\n전략별로 보려면 \"상대강도 전략 추천 왜 뽑혔어?\"처럼 "
+                     "물어보세요. 전략은 기술적·시황·매크로·상대강도·낙폭과대 "
+                     "반등 5개이고, 선정 horizon은 앞으로 2주~1달입니다. "
+                     "자세한 전략별 추천·백테스트는 추천종목 탭에 있어요.")
         return "\n".join(lines) + footer
     if intent == "backtest":
         buckets = brief.get("buckets") or {}
         names = [bucket] if bucket in buckets else list(buckets)
         if not names:
             return "백테스트 데이터를 계산하지 못했어요." + footer
-        lines = ["버킷 백테스트 요약이에요. 같은 규칙으로 월말 리밸런싱, "
-                 "동일 비중 상위 5종목, 벤치마크는 S&P500 50% + KOSPI 50%입니다."]
+        lines = ["전략 백테스트 요약이에요. 같은 규칙으로 2주 간격(10거래일) "
+                 "리밸런싱, 동일 비중 상위 5종목, 벤치마크는 S&P500 50% + "
+                 "KOSPI 50%입니다. 선정 horizon은 앞으로 2주~1달이에요."]
         for name in names:
             bt = (buckets.get(name) or {}).get("backtest")
             if bt is None:
-                lines.append(f"\n**{name} 버킷**: 데이터 부족으로 계산하지 못했어요.")
+                lines.append(f"\n**{name} 전략**: 데이터 부족으로 계산하지 못했어요.")
                 continue
             stt = bt.get("stats") or {}
             lines.append(
-                f"\n**{name} 버킷** ({bt.get('start', '—')} ~ {bt.get('end', '—')}, "
-                f"{bt.get('months', 0)}개월)")
+                f"\n**{name} 전략** ({bt.get('start', '—')} ~ {bt.get('end', '—')}, "
+                f"보유 {bt.get('months', 0)}개 기간)")
             lines.append(
                 f"- 누적 수익률 {_chat_frac_pct(stt.get('total_return'))} · "
                 f"CAGR {_chat_frac_pct(stt.get('cagr'))} · "
                 f"샤프 {_chat_num(stt.get('sharpe'))} · "
                 f"MDD {_chat_frac_pct(stt.get('mdd'))}")
             lines.append(
-                f"- 승률 근거: 승리 {stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
-                f"= {_chat_num(stt.get('월간 승률(%)'), 0)}% "
-                "(버킷 수익률이 양수인 보유 기간 비율)")
+                f"- 승률 근거: 승리 {stt.get('승리 기간', stt.get('승리 개월', 0))}/"
+                f"{stt.get('기간 수', stt.get('월 수', 0))}개 기간 "
+                f"= {_chat_num(stt.get('기간 승률(%)', stt.get('월간 승률(%)')), 0)}% "
+                "(전략 수익률이 양수인 보유 기간 비율)")
             if not _chat_is_nan(stt.get("벤치마크 누적 수익률")):
                 lines.append(
                     f"- 벤치마크 누적 {_chat_frac_pct(stt.get('벤치마크 누적 수익률'))} · "
@@ -5062,8 +5316,8 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
         lines.append(f"\n한계: 거래비용·세금·슬리피지 미반영, "
                      f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 유니버스를 "
                      "과거에 그대로 적용해 생존 편향이 크고, 과거 성과가 미래 "
-                     "수익을 보장하지 않습니다. 리밸런싱 기록 전체는 데일리 탭 "
-                     "버킷 상세보기에서 CSV로 받을 수 있어요.")
+                     "수익을 보장하지 않습니다. 리밸런싱 기록 전체는 추천종목 탭 "
+                     "전략 상세보기에서 CSV로 받을 수 있어요.")
         return "\n".join(lines) + footer
     if intent == "flow":
         if flow_row is not None:
@@ -5212,7 +5466,9 @@ def chatbot_context_text(question, brief) -> str:
                     f"{r.get('교차확인', '')} (기준일 {r.get('기준일', '—')})")
         buckets = brief.get("buckets") or {}
         if buckets:
-            lines.append("\n## 전략 버킷 + 백테스트 요약")
+            lines.append("\n## 전략별 추천 + 백테스트 요약 "
+                         "(전략 5개, horizon 앞으로 2주~1달, "
+                         "백테스트 2주 간격 리밸런싱)")
             for name, b in buckets.items():
                 picks_b = (b or {}).get("picks")
                 pick_names = (", ".join(picks_b["종목"].tolist())
@@ -5230,7 +5486,8 @@ def chatbot_context_text(question, brief) -> str:
                     f"{_chat_frac_pct(stt.get('cagr'))}, 샤프 "
                     f"{_chat_num(stt.get('sharpe'))}, MDD "
                     f"{_chat_frac_pct(stt.get('mdd'))}, 승률 "
-                    f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
+                    f"{stt.get('승리 기간', stt.get('승리 개월', 0))}/"
+                    f"{stt.get('기간 수', stt.get('월 수', 0))}개 기간 "
                     "(거래비용·세금 미반영, 생존 편향 있음)")
         etf_buckets = brief.get("etf_buckets") or {}
         if etf_buckets:
@@ -5399,18 +5656,20 @@ def fetch_dividend_history(ticker_yf, start_date_str):
 
 def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
                            limits_text):
-    """버킷 백테스트 요약+차트+상세보기 렌더링 (연금 ETF 섹션용).
+    """전략 백테스트 요약+차트+상세보기 렌더링 (주식 전략·연금 ETF 공용).
 
-    주식 버킷 섹션은 기존 인라인 렌더링을 그대로 두고, ETF 섹션이
-    같은 상세보기(월별 표·리밸런싱 기록·승률 근거·CSV)를 갖도록
-    공통 형태로 뽑았다. 벤치마크 라벨과 한계 문구는 호출 측이 정한다."""
+    리밸런싱 주기 표기는 bt의 rebalance_label/period_label을 따른다
+    (주식 전략 2주 간격, 연금 ETF 월말). 벤치마크 라벨과 한계 문구는
+    호출 측이 정한다."""
     if bt is None:
         st.caption("백테스트: 데이터가 부족해 이번에는 계산하지 못했습니다 "
                    "(3년치 가격 데이터가 1년 미만이거나 조회 실패).")
         return
-    st.markdown("**백테스트 — 같은 규칙, 월말 리밸런싱, 동일 비중 상위 5개 "
+    _plabel = bt.get("period_label", "월")
+    st.markdown(f"**백테스트 — 같은 규칙, {bt.get('rebalance_label', '월말 리밸런싱')}, "
+                "동일 비중 상위 5개 "
                 f"(벤치마크: {benchmark_label}) · 기간 {bt['start']} ~ {bt['end']} "
-                f"· {bt['months']}개월 · 거래비용·세금·슬리피지 미반영 · "
+                f"· 보유 {bt['months']}개 기간 · 거래비용·세금·슬리피지 미반영 · "
                 "현재 유니버스 기준(생존 편향 있음)**")
     stt = bt["stats"]
     metric_row([
@@ -5420,9 +5679,10 @@ def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
         ("샤프 지수", f"{stt.get('sharpe', np.nan):.2f}"
          if not np.isnan(stt.get("sharpe", np.nan)) else "—"),
         ("최대 낙폭(MDD)", pct(stt.get("mdd"))),
-        (f"월간 승률({stt.get('월 수', 0)}개월)",
-         f"{stt.get('월간 승률(%)', np.nan):.0f}%"
-         if not np.isnan(stt.get("월간 승률(%)", np.nan)) else "—"),
+        (f"{_plabel} 승률({stt.get('기간 수', stt.get('월 수', 0))}개 기간)",
+         f"{stt.get('기간 승률(%)', stt.get('월간 승률(%)', np.nan)):.0f}%"
+         if not np.isnan(stt.get("기간 승률(%)",
+                                 stt.get("월간 승률(%)", np.nan))) else "—"),
     ], per_row=3)
     eq = bt["equity"]
     fig_bt = go.Figure()
@@ -5449,15 +5709,16 @@ def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
                + ". 오늘의 추천은 1시간 캐시로 따로 갱신됩니다.")
     _detail = bt.get("detail")
     _monthly = bt.get("monthly_detail")
-    with st.expander(f"🔍 {bname} 버킷 백테스트 상세보기 — "
-                     "리밸런싱 기록·월별 수익률·계산 근거"):
+    with st.expander(f"🔍 {bname} 전략 백테스트 상세보기 — "
+                     "리밸런싱 기록·기간별 수익률·계산 근거"):
         st.markdown("**규칙·점수 산식**")
         st.markdown(BUCKET_RULE_DETAIL.get(bname, ""))
         _uni = bt.get("universe") or []
-        _method = ("**방법** — 매월 말, 그날까지의 데이터만으로 "
+        _method = (f"**방법** — {bt.get('rebalance_label', '월말 리밸런싱')}으로, "
+                   "각 리밸런싱일에 그날까지의 데이터만으로 "
                    + (f"유니버스 {len(_uni)}개의 " if _uni else "유니버스의 ")
                    + f"점수를 계산해 상위 {bt.get('n_holdings', 5)}개를 "
-                     "동일 비중으로 다음 달 말까지 보유합니다. ")
+                     "동일 비중으로 다음 리밸런싱일까지 보유합니다. ")
         if bt.get("first_rebalance"):
             _method += f"첫 리밸런싱 {bt['first_rebalance']}, "
         _method += (f"보유 기간 {bt['months']}개, 데이터 기준일 "
@@ -5477,12 +5738,13 @@ def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
                        "리밸런싱 기록은 표시할 수 없습니다. "
                        "위 요약 지표는 기존 계산 결과입니다.")
         if _monthly is not None and not _monthly.empty:
-            st.markdown(f"**월별(보유 기간별) 수익률** — 승률 "
-                        f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
-                        f"= {stt.get('월간 승률(%)', np.nan):.0f}% "
-                        "(버킷 수익률이 양수인 기간 비율)")
+            st.markdown(f"**보유 기간별 수익률** — 승률 "
+                        f"{stt.get('승리 기간', stt.get('승리 개월', 0))}/"
+                        f"{stt.get('기간 수', stt.get('월 수', 0))}개 기간 "
+                        f"= {stt.get('기간 승률(%)', stt.get('월간 승률(%)', np.nan)):.0f}% "
+                        "(전략 수익률이 양수인 기간 비율)")
             st.dataframe(_monthly, width="stretch", hide_index=True)
-            download_csv(_monthly, f"📥 {bname} 버킷 월별 수익률 CSV",
+            download_csv(_monthly, f"📥 {bname} 전략 기간별 수익률 CSV",
                          f"{key_prefix}_monthly.csv")
         if _detail is not None and not _detail.empty:
             st.markdown("**리밸런싱 기록** — 종목별 기여도를 더하면 그 기간 "
@@ -5494,16 +5756,16 @@ def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
             _show = _detail if _sel == "전체" else \
                 _detail[_detail["리밸런싱일"] == _sel]
             st.dataframe(_show, width="stretch", hide_index=True)
-            download_csv(_detail, f"📥 {bname} 버킷 리밸런싱 기록 CSV",
+            download_csv(_detail, f"📥 {bname} 전략 리밸런싱 기록 CSV",
                          f"{key_prefix}_detail.csv")
 
 # ============================================================
 # 3. 탭 구성
 # ============================================================
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab_picks, tab10 = st.tabs([
     "기술적 분석", "글로벌 비교", "섹터 밸류에이션", "포트폴리오",
     "배당 트래커", "퀀트 스크리너", "파생 관제", "ETF 왝더독", "📅 데일리",
-    "🤖 덕칠이 챗봇",
+    "🎯 추천종목", "🤖 덕칠이 챗봇",
 ])
 
 # ---------------- [탭 1] 기술적 분석 ----------------
@@ -7032,8 +7294,9 @@ with tab9:
                 st.markdown(f"가장 크게 작용한 요인: {top_txt}")
             st.caption(f"레짐 팩터 {brief.get('regime_asof', '기준일 미상')} · "
                        "자세한 팩터별 기여도와 히스토리는 글로벌 비교 탭에서 확인하세요.")
-        # 3) 추천 종목 Top 10 (종합 점수) — 아래 버킷 섹션과 별개
-        st.markdown("#### 오늘의 추천 종목 Top 10 — 종합 점수")
+        # 3) 추천 종목 종합 상위 — 데일리에서는 시장별 3개만 간추려 보여준다.
+        #    전략별 전체 추천·백테스트는 추천종목 탭에 있다.
+        st.markdown("#### 오늘의 추천 종목 — 종합 점수 상위 (간추림)")
         st.markdown("점수 = 모멘텀(30) + 수급(30) + 밸류에이션(20) + 레짐 적합(20).")
         st.markdown("Risk-Off 국면이면 저변동성·배당에, Risk-On 국면이면 모멘텀에 가점을 줍니다.")
         st.caption(f"추천 종목 가격 {brief.get('picks_asof', '기준일 미상')} · "
@@ -7047,8 +7310,9 @@ with tab9:
                    "점수를 받을 기회가 없다는 한계가 있습니다.")
         show_cols = ["종목", "데일리 점수", "1개월(%)", "3개월(%)", "MFI", "CMF",
                      "RVOL", "Fwd PER", "ROE(%)"]
-        for market, dfp in [("🇺🇸 미국", brief["picks_us"]), ("🇰🇷 한국", brief["picks_kr"])]:
-            st.markdown(f"##### {market} 상위 5개")
+        for market, _dfp_all in [("🇺🇸 미국", brief["picks_us"]), ("🇰🇷 한국", brief["picks_kr"])]:
+            dfp = _dfp_all.head(3) if _dfp_all is not None else _dfp_all
+            st.markdown(f"##### {market} 상위 3개 (종합 상위 5개 중)")
             if dfp is None or dfp.empty:
                 st.info("추천 종목을 계산하지 못했습니다. 조회 실패 목록을 확인해 주세요.")
             else:
@@ -7083,126 +7347,42 @@ with tab9:
                        "미국 종목은 해당 실데이터가 없어 교차확인 대상이 아닙니다.")
             download_csv(_kr_flow, "📥 한국 추천 실수급 교차확인 CSV",
                          "daily_kr_flow_check.csv")
-        # 3-1) 추천 종목 — 전략별 버킷 + 백테스트 (뭉뚱그리지 않고 칸별로)
-        st.markdown("#### 🎯 추천 종목 — 전략별 버킷 + 백테스트")
-        st.markdown("같은 종목이라도 고른 이유가 다릅니다. 버킷마다 규칙·상위 종목·"
-                    "과거 백테스트를 함께 보여줍니다. 백테스트는 시뮬레이션이며 "
-                    "과거 성과가 미래 수익을 보장하지 않습니다.")
-        buckets = brief.get("buckets", {})
-        if not buckets:
-            st.info("버킷 데이터를 계산하지 못했습니다. 잠시 후 다시 실행해 주세요.")
-        for _bi, (bname, brule) in enumerate([("기술적", "추세·모멘텀·RSI·이평 배열로 고른다. RSI 40~70 적정 구간에 가점."),
-                             ("시황", "현재 레짐(Risk-On/Off)에 맞는 수급 종목. CMF·MFI·거래량 급증·OBV + 레짐 적합."),
-                             ("매크로", "종목의 매크로 민감도 × 최근 20일 매크로 방향이 맞는 종목.")]):
-            b = buckets.get(bname, {})
-            st.markdown(f"##### {bname} 추천 — {b.get('rule', brule)}")
-            picks_b = b.get("picks")
-            if picks_b is None or picks_b.empty:
-                st.info("이 버킷의 추천 종목을 계산하지 못했습니다.")
-            else:
-                cols_b = (["종목", "회사명", "시장", "버킷 점수"]
-                          if "회사명" in picks_b.columns
-                          else ["종목", "시장", "버킷 점수"]) \
-                    if "버킷 점수" in picks_b.columns else list(picks_b.columns)
-                st.dataframe(picks_b[cols_b], width="stretch", hide_index=True)
-                for _, r in picks_b.iterrows():
-                    st.markdown(f"- **{r['종목']}** ({r['버킷 점수']}점): {r['근거']}"
-                                + (f"  \n  ⚠️ 주의: {r['주의']}" if r["주의"] != "—" else ""))
-            bt = b.get("backtest")
-            if bt is None:
-                st.caption("백테스트: 데이터가 부족해 이번에는 계산하지 못했습니다 "
-                           "(3년치 가격 데이터가 1년 미만이거나 조회 실패).")
-            else:
-                st.markdown("**백테스트 — 같은 규칙, 월말 리밸런싱, 동일 비중 상위 5종목 "
-                            f"(벤치마크: S&P500 50% + KOSPI 50%) · 기간 {bt['start']} ~ {bt['end']} "
-                            f"· {bt['months']}개월 · 거래비용·세금·슬리피지 미반영 · "
-                            f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 유니버스를 과거에 그대로 적용(생존 편향 큼)**")
-                stt = bt["stats"]
-                metric_row([
-                    ("누적 수익률", pct(stt.get("total_return"))),
-                    ("연환산 수익률(CAGR)", pct(stt.get("cagr"))),
-                    ("변동성(연)", pct(stt.get("vol"))),
-                    ("샤프 지수", f"{stt.get('sharpe', np.nan):.2f}" if not np.isnan(stt.get("sharpe", np.nan)) else "—"),
-                    ("최대 낙폭(MDD)", pct(stt.get("mdd"))),
-                    (f"월간 승률({stt.get('월 수', 0)}개월)", f"{stt.get('월간 승률(%)', np.nan):.0f}%" if not np.isnan(stt.get("월간 승률(%)", np.nan)) else "—"),
-                ], per_row=3)
-                eq = bt["equity"]
-                fig_bt = go.Figure()
-                fig_bt.add_trace(go.Scatter(x=eq.index, y=eq.values, name=f"{bname} 버킷",
-                                            line=dict(color=NAVY, width=2)))
-                if bt.get("benchmark_equity") is not None:
-                    be = bt["benchmark_equity"]
-                    fig_bt.add_trace(go.Scatter(x=be.index, y=be.values, name="벤치마크(S&P500 50% + KOSPI 50%)",
-                                                line=dict(color=GOLD, width=2, dash="dash")))
-                fig_bt.update_layout(yaxis_title="누적 가치 (시작=100)")
-                _bt_log_ok = log_scale_eligible(eq.values) and (
-                    bt.get("benchmark_equity") is None
-                    or log_scale_eligible(bt["benchmark_equity"].values))
-                if log_toggle(f"t9_bt_log_{_bi}", disabled=not _bt_log_ok) and _bt_log_ok:
-                    apply_log_scale(fig_bt)
-                st.plotly_chart(style_fig(fig_bt, height=380,
-                                          title=f"{bname} 버킷 백테스트 — 누적 수익률 vs 벤치마크"),
-                                width="stretch")
-                st.caption(f"마지막 리밸런싱 보유 종목: {', '.join(bt.get('holdings_last', [])) or '—'}")
-                st.caption("백테스트 결과는 최대 6시간 캐시됩니다"
-                           + (f" (계산 {bt['computed_at']} KST)" if bt.get("computed_at") else "")
-                           + ". 오늘의 추천 종목은 1시간 캐시로 따로 갱신됩니다.")
-                # 상세보기: 계산 근거를 직접 검증할 수 있게 리밸런싱 기록을
-                # 전부 펼친다. 접힌 영역이라 기본 로딩에는 영향이 없다.
-                _detail = bt.get("detail")
-                _monthly = bt.get("monthly_detail")
-                with st.expander(f"🔍 {bname} 버킷 백테스트 상세보기 — 리밸런싱 기록·월별 수익률·계산 근거"):
-                    st.markdown("**규칙·점수 산식**")
-                    st.markdown(BUCKET_RULE_DETAIL.get(bname, ""))
-                    _uni = bt.get("universe") or []
-                    _method = ("**방법** — 매월 말, 그날까지의 데이터만으로 "
-                               + (f"유니버스 {len(_uni)}종목의 " if _uni else "유니버스 종목의 ")
-                               + f"점수를 계산해 상위 {bt.get('n_holdings', 5)}종목을 "
-                                 "동일 비중으로 다음 달 말까지 보유합니다. ")
-                    if bt.get("first_rebalance"):
-                        _method += f"첫 리밸런싱 {bt['first_rebalance']}, "
-                    _method += (f"보유 기간 {bt['months']}개, 데이터 기준일 "
-                                f"{bt['end']} 종가까지. 종목에 결측일이 있으면 "
-                                "그날은 보유 종목끼리 비중을 다시 나눕니다.")
-                    st.markdown(_method)
-                    if bname == "시황" and not bt.get("regime_applied", True):
-                        st.caption("⚠️ 과거 레짐 점수를 계산하지 못해 이번 백테스트는 "
-                                   "레짐 적합을 중립으로 두고 계산했습니다.")
-                    if _uni:
-                        st.markdown("**유니버스** — " + ", ".join(_uni))
-                    st.markdown("**한계** — 거래비용·세금·슬리피지 미반영, "
-                                f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 "
-                                "유니버스를 과거 3년에 그대로 적용해, 그 사이 "
-                                "상장폐지되거나 순위에서 밀려난 종목이 빠져 "
-                                "생존 편향이 기존 30종목 유니버스보다 큽니다. "
-                                "최근 상장한 대형주(ANT·SPCX·SKHY 등)는 과거 "
-                                "구간 데이터가 짧아 초기 리밸런싱에서 사실상 "
-                                "제외됩니다. 배당 재투자 미반영(가격 수익률), "
-                                "과거 성과가 미래 수익을 보장하지 않습니다.")
-                    if _monthly is None or _monthly.empty:
-                        st.caption("상세 기록이 없는 이전 계산 결과라 월별 표·"
-                                   "리밸런싱 기록은 표시할 수 없습니다. "
-                                   "위 요약 지표는 기존 계산 결과입니다.")
-                    if _monthly is not None and not _monthly.empty:
-                        st.markdown(f"**월별(보유 기간별) 수익률** — 승률 "
-                                    f"{stt.get('승리 개월', 0)}/{stt.get('월 수', 0)}개월 "
-                                    f"= {stt.get('월간 승률(%)', np.nan):.0f}% "
-                                    "(버킷 수익률이 양수인 기간 비율)")
-                        st.dataframe(_monthly, width="stretch", hide_index=True)
-                        download_csv(_monthly, f"📥 {bname} 버킷 월별 수익률 CSV",
-                                     f"backtest_{_bi}_monthly.csv")
-                    if _detail is not None and not _detail.empty:
-                        st.markdown("**리밸런싱 기록** — 종목별 기여도를 더하면 그 기간 "
-                                    "포트폴리오 수익률과 일치합니다.")
-                        _reb_dates = list(dict.fromkeys(_detail["리밸런싱일"]))
-                        _sel = st.selectbox("리밸런싱 날짜 선택 (전체는 아래 표·CSV)",
-                                            ["전체"] + _reb_dates[::-1],
-                                            key=f"t9_bt_detail_date_{_bi}")
-                        _show = _detail if _sel == "전체" else \
-                            _detail[_detail["리밸런싱일"] == _sel]
-                        st.dataframe(_show, width="stretch", hide_index=True)
-                        download_csv(_detail, f"📥 {bname} 버킷 리밸런싱 기록 CSV",
-                                     f"backtest_{_bi}_detail.csv")
+        # 3-1) 전략별 추천 요약 — 데일리에서는 전략별 1위만 간추려 보여준다.
+        #    전략별 전체 추천(국내·해외 각 5개)·백테스트 상세는 추천종목 탭.
+        st.markdown("#### 🎯 전략별 추천 요약 — 전략별 1위")
+        st.markdown(f"전략 {len(STRATEGY_DEFS)}개(기술적·시황·매크로·상대강도·"
+                    f"낙폭과대 반등), 선정 horizon은 {STRATEGY_HORIZON}입니다. "
+                    "자세한 전략별 추천·백테스트는 **🎯 추천종목 탭**에서 확인하세요.")
+        _sum_rows = []
+        for _sdef in STRATEGY_DEFS:
+            _b = (brief.get("buckets") or {}).get(_sdef["이름"], {})
+            _picks_b = _b.get("picks")
+            def _leader(_mkt):
+                if _picks_b is None or _picks_b.empty:
+                    return "—"
+                _hit = _picks_b[_picks_b["시장"] == _mkt]
+                if _hit.empty:
+                    return "—"
+                _r = _hit.iloc[0]
+                return f"{_r['종목']} ({_r['버킷 점수']}점)"
+            _bt = _b.get("backtest")
+            _bt_txt = "계산 실패"
+            if _bt is not None:
+                _stt = _bt.get("stats") or {}
+                _bt_txt = (f"누적 {pct(_stt.get('total_return'))} · "
+                           f"승률 {_stt.get('기간 승률(%)', float('nan')):.0f}%"
+                           if _stt.get("기간 승률(%)") is not None
+                           and not np.isnan(_stt.get("기간 승률(%)", np.nan))
+                           else f"누적 {pct(_stt.get('total_return'))}")
+            _sum_rows.append({"전략": _sdef["이름"],
+                              "🇺🇸 미국 1위": _leader("미국"),
+                              "🇰🇷 한국 1위": _leader("한국"),
+                              "백테스트(2주 간격, 3년)": _bt_txt})
+        st.dataframe(pd.DataFrame(_sum_rows), width="stretch", hide_index=True)
+        st.caption("백테스트는 같은 규칙으로 2주 간격 리밸런싱·동일비중 상위 5종목 "
+                   "시뮬레이션이며, 거래비용·세금 미반영에 현재 시총 상위 100+100 "
+                   "유니버스를 과거에 적용한 생존 편향이 커서 수치가 부풀려져 "
+                   "있습니다. 전략 실력으로 읽지 마세요.")
         # 3-2) 연금계좌용 국내상장 ETF — 주식 추천과 섞지 않는 별도 섹션
         st.markdown("#### 🏦 연금계좌용 국내상장 ETF 추천 — 전략별 버킷")
         st.markdown("위 주식 추천과는 완전히 분리된 섹션입니다. 국내상장 ETF만으로 "
@@ -7288,6 +7468,104 @@ with tab9:
                if d is not None and not d.empty]
         download_csv(pd.concat(_dl, ignore_index=True) if _dl else pd.DataFrame(),
                      "📥 데일리 추천 종목 CSV", "daily_picks.csv")
+
+# ---------------- [탭 11] 추천종목 (전략별) ----------------
+with tab_picks:
+    st.markdown("### 🎯 추천종목 — 전략별 추천 + 백테스트")
+    st.markdown('<p class="section-note">전략마다 고르는 이유가 다릅니다. '
+                '선정 horizon은 앞으로 2주~1달이고, 백테스트도 같은 규칙으로 '
+                '2주 간격 리밸런싱해 검증합니다. 추천은 규칙 기반 점수이며 '
+                '투자 권유가 아닙니다.</p>', unsafe_allow_html=True)
+    if st.button("추천종목 불러오기", type="primary", key="t_picks_run"):
+        st.session_state["daily_run"] = True
+    if not st.session_state.get("daily_run"):
+        st.info("버튼을 누르면 데일리와 같은 데이터를 조회해(1시간 캐시) "
+                "전략별 추천과 백테스트를 보여줍니다.")
+    else:
+        with st.spinner("전략별 추천·백테스트 조회 중..."):
+            brief = fetch_daily_briefing(BACKTEST_CACHE_VERSION)
+        st.caption(f"조회 시각 {brief['fetched_at']} KST · 추천 종목 가격 "
+                   f"{brief.get('picks_asof', '기준일 미상')} · "
+                   f"레짐 {brief.get('regime_score') if brief.get('regime_score') is None else round(brief['regime_score'], 1)}점"
+                   f"({brief.get('regime_label', '')}) · 출처: Yahoo Finance · "
+                   "FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
+        st.caption(brief.get("universe_basis") or universe_basis_caption())
+        buckets = brief.get("buckets", {})
+        # 전략 비교 요약표
+        st.markdown("#### 전략 비교 — 백테스트 요약 (2주 간격 리밸런싱, 3년)")
+        _cmp_rows = []
+        for _sdef in STRATEGY_DEFS:
+            _bt = (buckets.get(_sdef["이름"]) or {}).get("backtest")
+            if _bt is None:
+                _cmp_rows.append({"전략": _sdef["이름"], "누적 수익률": "계산 실패"})
+                continue
+            _stt = _bt.get("stats") or {}
+            _cmp_rows.append({
+                "전략": _sdef["이름"],
+                "누적 수익률": pct(_stt.get("total_return")),
+                "CAGR": pct(_stt.get("cagr")),
+                "샤프": (f"{_stt['sharpe']:.2f}"
+                         if not np.isnan(_stt.get("sharpe", np.nan)) else "—"),
+                "MDD": pct(_stt.get("mdd")),
+                "2주 승률": (f"{_stt['기간 승률(%)']:.0f}% "
+                             f"({_stt.get('승리 기간', 0)}/{_stt.get('기간 수', 0)}기간)"
+                             if not np.isnan(_stt.get("기간 승률(%)", np.nan))
+                             else "—"),
+                "벤치마크 누적": pct(_stt.get("벤치마크 누적 수익률")),
+            })
+        st.dataframe(pd.DataFrame(_cmp_rows), width="stretch", hide_index=True)
+        st.caption("벤치마크는 S&P500 50% + KOSPI 50%. 거래비용·세금·슬리피지 "
+                   "미반영, 현재 시총 상위 100+100 유니버스를 과거 3년에 그대로 "
+                   "적용한 생존 편향이 커서 누적 수익률이 부풀려져 있습니다. "
+                   "2026-12-23 개편 전 월말 리밸런싱 수치와는 리밸런싱 간격과 "
+                   "점수 윈도우(252일→120일)가 달라 직접 비교할 수 없습니다.")
+        for _si, _sdef in enumerate(STRATEGY_DEFS):
+            _name = _sdef["이름"]
+            _b = buckets.get(_name, {})
+            st.markdown(f"#### {_si + 1}. {_name} 전략")
+            st.markdown(f"**규칙** — {_sdef['규칙']}")
+            st.markdown(f"**선정 horizon** — {STRATEGY_HORIZON} · "
+                        f"**한계** — {_sdef['한계']}")
+            _picks_b = _b.get("picks")
+            if _picks_b is None or _picks_b.empty:
+                st.info("이 전략의 추천 종목을 계산하지 못했습니다.")
+            else:
+                for _mkt, _flag in (("미국", "🇺🇸"), ("한국", "🇰🇷")):
+                    _sub = _picks_b[_picks_b["시장"] == _mkt]
+                    st.markdown(f"##### {_flag} {_mkt} 상위 {len(_sub)}개")
+                    if _sub.empty:
+                        st.info("추천 종목을 계산하지 못했습니다.")
+                        continue
+                    _cols = (["종목", "회사명", "버킷 점수"]
+                             if "회사명" in _sub.columns and _mkt == "미국"
+                             else ["종목", "버킷 점수"])
+                    st.dataframe(_sub[_cols], width="stretch", hide_index=True)
+                    for _, _r in _sub.iterrows():
+                        st.markdown(f"- **{_r['종목']}** ({_r['버킷 점수']}점): {_r['근거']}"
+                                    + (f"  \n  ⚠️ 주의: {_r['주의']}"
+                                       if _r["주의"] != "—" else ""))
+                if _name == "시황":
+                    st.caption("한국 종목 실수급 교차확인은 데일리 탭의 "
+                               "'한국 추천 종목 실수급 교차확인' 표를 확인하세요 "
+                               "(종합 추천 기준, 네이버 금융 실데이터).")
+            render_bucket_backtest(
+                _name, _b.get("backtest"), "S&P500 50% + KOSPI 50%",
+                f"t_picks_bt_{_si}",
+                "거래비용·세금·슬리피지 미반영, "
+                f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 유니버스를 "
+                "과거 3년에 그대로 적용해 생존 편향이 큽니다(상장폐지·순위 "
+                "이탈 종목 제외, 최근 상장 대형주는 초기 구간 데이터 부족으로 "
+                "사실상 제외). 배당 재투자 미반영(가격 수익률), 과거 성과가 "
+                "미래 수익을 보장하지 않습니다.")
+        # 전략 변경 히스토리
+        st.markdown("#### 📜 전략 변경 히스토리")
+        st.markdown("전략을 추가·변경·삭제할 때마다 여기에 기록합니다. "
+                    f"전략은 최소 5개를 유지합니다(현재 {len(STRATEGY_DEFS)}개).")
+        st.dataframe(pd.DataFrame(STRATEGY_HISTORY),
+                     width="stretch", hide_index=True)
+        if brief.get("failed"):
+            with st.expander(f"조회 실패 {len(brief['failed'])}건 (추천에서 제외됨)"):
+                st.write(", ".join(brief["failed"]))
 
 # ---------------- [탭 10] 덕칠이 챗봇 ----------------
 with tab10:
