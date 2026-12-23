@@ -2449,10 +2449,14 @@ STRATEGY_HISTORY = [
                  "급증·저변동 방어 3개를 채택(전략 5개 → 8개), 변동성 조정 "
                  "모멘텀·이평 눌림목은 최근 3년 구간에만 성과가 몰리고 이전 "
                  "구간이 벤치마크에 못 미쳐 탈락. 기존 5개 재평가: 전부 전체 "
-                 "기간 벤치마크를 이겼으나 시황은 최근 3년 승률 49%로 약화돼 "
-                 "관찰 대상으로 기록(삭제하지 않음). 데일리 탭은 10년 백테스트 "
-                 "완료를 기다리지 않고 요약만 보여주며 상세는 추천종목 탭 "
-                 "버튼으로 불러온다(연금 ETF 백테스트는 3년 유지)",
+                 "기간 벤치마크를 이겼으나 시황은 최근 3년 구간이 약화돼 "
+                 "관찰 대상으로 기록(삭제하지 않음). 채택·탈락 판단에 쓴 "
+                 "평가 수치는 FRED 매크로(금리·스프레드 등)를 받지 못한 "
+                 "로컬 환경 평가값이라, 라이브 비교표 수치와 다를 수 있다"
+                 "(예: 시황 최근 3년 승률은 로컬 평가 49%, 라이브 54%로 "
+                 "확인됨 — 화면 판단은 라이브 비교표 기준). 데일리 탭은 "
+                 "10년 백테스트를 자동 계산하지 않고 요약만 보여주며 상세는 "
+                 "추천종목 탭 버튼으로 불러온다(연금 ETF 백테스트는 3년 유지)",
      "이유": "사용자 지시: 전략을 계속 찾아 구성하고 백테스팅 기간을 최소 10년으로 "
             "연장. 과최적화 방지를 위해 한 구간에서만 튀는 후보는 채택하지 않음. "
             "현재 유니버스를 10년 과거에 적용하는 생존 편향이 훨씬 커져 캡션 강화"},
@@ -4377,8 +4381,8 @@ def format_section_timings(timings: dict) -> str:
               ("mcap", "시총 카드 info"),
               ("index_regime", "지수·레짐"), ("picks", "추천 계산"),
               ("bucket_today", "버킷 오늘 점수"),
-              ("bucket_backtest", "버킷 백테스트(10년, 병렬 제출·데일리 대기 없음)"),
-              ("etf", "연금 ETF 버킷·백테스트(백테스트 처음부터 병렬)")]
+              ("bucket_backtest", "버킷 백테스트(10년, 데일리 계산 안 함·계산된 결과만 표시)"),
+              ("etf", "연금 ETF 버킷·백테스트(info 조회 뒤 제출)")]
     if not any(isinstance(timings.get(k), (int, float))
                for k in ("bucket_today", "bucket_backtest")):
         labels.insert(4, ("buckets", "버킷·백테스트"))
@@ -4569,6 +4573,13 @@ def _fetch_daily_info_once(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v17-daily-no-backtest-compete: 데일리 조회에서 주식 10년 백테스트를
+#   제출하지 않는다(2026-12-23 라이브 콜드 116초·info 29/61 급락 —
+#   백테스트 일괄 다운로드가 프리페치·info와 야후 요청을 두고 경쟁).
+#   데일리는 이미 계산된 결과(메모)만 표시하고, 계산은 추천종목 탭
+#   버튼에서만 실행한다. 연금 ETF 백테스트 제출은 info 조회 뒤로
+#   미루고, info 실패 재시도는 2라운드(쉬는 시간 확대)로 강화.
+#   백테스트 산식·값은 동일하다.
 # v16-strategy-10y: 주식 전략 백테스트 3년 -> 10년(2주 간격 유지),
 #   구간별 성과(전체/최근 3년/이전/전반/후반), 상장 65거래일 미만
 #   종목 선정 제외, 신규 전략 채택, 데일리는 백테스트 완료를 기다리지
@@ -4593,7 +4604,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v16-strategy-10y"
+BACKTEST_CACHE_VERSION = "v17-daily-no-backtest-compete"
 # 주식 전략 백테스트 기간(년). 연금 ETF는 상장 기간이 짧은 ETF가 많아
 # 3년을 유지한다(사용자 지시는 추천 전략 백테스트 10년 연장).
 STRATEGY_BACKTEST_YEARS = 10
@@ -4740,6 +4751,39 @@ def _cached_bucket_backtest(bucket_name, day_key):
     bt["cache_day"] = day_key
     return bt
 
+# 주식 10년 백테스트 결과 메모(최대 6시간). 데일리 조회는 백테스트를
+# 제출·계산하지 않고 이 메모에 이미 있는 결과만 표시한다 — 데일리
+# 프리페치·info 조회와 야후 요청을 두고 경쟁하면 콜드 조회가
+# 116초로 늘고 info 성공이 29/61로 급락했다(2026-12-23 라이브).
+# 계산은 추천종목 탭 버튼(compute_bucket_backtest)에서만 실행한다.
+_BACKTEST_RESULT_MEMO = {}
+_BACKTEST_RESULT_MEMO_LOCK = threading.Lock()
+BACKTEST_RESULT_MEMO_TTL_SEC = 6 * 3600
+
+def peek_bucket_backtest(bucket_name, day_key, now=None):
+    """이미 계산된 백테스트 결과만 돌려준다(없으면 None, 계산 안 함)."""
+    now_ts = time.time() if now is None else now
+    with _BACKTEST_RESULT_MEMO_LOCK:
+        hit = _BACKTEST_RESULT_MEMO.get((bucket_name, day_key))
+        if hit is not None and now_ts - hit[0] < BACKTEST_RESULT_MEMO_TTL_SEC:
+            return hit[1]
+    return None
+
+def compute_bucket_backtest(bucket_name, day_key):
+    """백테스트를 실제로 계산(6시간 캐시)하고 메모에도 남긴다.
+    추천종목 탭 버튼 전용 — 데일리 조회 경로에서는 부르지 않는다."""
+    bt = _cached_bucket_backtest(bucket_name, day_key)
+    with _BACKTEST_RESULT_MEMO_LOCK:
+        _BACKTEST_RESULT_MEMO[(bucket_name, day_key)] = (time.time(), bt)
+    return bt
+
+def backtest_state_label(state) -> str:
+    """백테스트 상태 -> 화면 표기. 계산 전과 실패를 구분한다."""
+    return {"not_run": "아직 계산 안 함",
+            "running": "계산 중",
+            "done": "계산 완료",
+            "failed": "계산 실패"}.get(state, "아직 계산 안 함")
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _cached_etf_bucket_backtest(bucket_name, day_key):
     """연금 ETF 버킷 백테스트 1개, 최대 6시간 캐시 (주식과 분리).
@@ -4792,22 +4836,14 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     _t0 = time.time()
     _timings = {}
     universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
-    # 0-0) 백테스트(주식 전략 + 연금 ETF 3개)를 맨 처음에 제출한다.
-    #    주식 10년 백테스트는 콜드에서 수 분 걸릴 수 있어 데일리 탭은
-    #    완료를 기다리지 않는다(아래 수거 구간 참고). 연금 ETF 백테스트는
-    #    데일리에서 기다리므로, 주식 작업 뒤에 줄 서지 않게 실행기를
-    #    분리한다. 결과는 각 구간에서 수거하고, 오늘 추천이 빈 버킷은
-    #    버린다(6시간 캐시만 데워진 셈).
+    # 0-0) 주식 10년 백테스트는 데일리 조회에서 제출하지 않는다.
+    #    맨 처음에 병렬 제출했더니 10년치 일괄 다운로드가 프리페치·
+    #    info 조회와 야후 요청을 두고 경쟁해 콜드 116초·info 29/61로
+    #    급락했다(2026-12-23 라이브, 직전 71초·그전 44초). 데일리는
+    #    이미 계산된 결과(메모)만 표시하고, 계산은 추천종목 탭 버튼
+    #    에서만 실행한다. 연금 ETF 백테스트 제출도 info 조회가 끝난
+    #    뒤(아래 5단계 직전)로 미뤄 경쟁을 피한다.
     _bt_day = str(kst_today())
-    _bt_ex = ThreadPoolExecutor(max_workers=4)
-    _etf_bt_ex = ThreadPoolExecutor(max_workers=3)
-    _bt_futs = {_bt_ex.submit(_cached_bucket_backtest, _bn,
-                              backtest_cache_key(_bn, _bt_day)): _bn
-                for _bn in STRATEGY_NAMES}
-    _etf_bt_futs = {_etf_bt_ex.submit(_cached_etf_bucket_backtest, _bn,
-                                      backtest_cache_key(f"ETF-{_bn}", _bt_day)): _bn
-                    for _bn in ("기술적", "시황", "매크로")}
-    _t_bt_submit = _t0
     # 0) 프리페치: 지수·레짐·유니버스(200종목)·버킷 매크로 가격을
     #    이름별 최장 기간 한 번씩, 기간별로 묶어 일괄 다운로드한다.
     #    info(밸류에이션)는 200종목 전부 받지 않고, 1차 점수 상위
@@ -4970,10 +5006,11 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         _shortlist = daily_info_shortlist(_prelim_rows, _flow_rows)
         _t_info = time.time()
         if _shortlist:
-            # info 워커 8개가 백테스트 일괄 다운로드와 겹치면 야후가
-            # 빈 응답을 주는 정황(2026-12-18 미국 info 전멸)이라
-            # 1차는 4개로 줄이고, 실패 종목만 잠시 쉬었다가 워커
-            # 2개로 한 번 더 시도한다. 전부 성공하면 재시도 없음.
+            # info 워커가 많거나 다른 일괄 다운로드와 겹치면 야후가
+            # 빈 응답을 주는 정황(2026-12-18 미국 info 전멸,
+            # 2026-12-23 백테스트 경쟁으로 29/61)이라 1차는 4개로
+            # 줄이고, 실패 종목만 쉬었다가 워커 2개로 재시도한다.
+            # 전부 성공하면 재시도 없음.
             with ThreadPoolExecutor(max_workers=4) as ex:
                 _ifuts = {ex.submit(_fetch_daily_info, n): n
                           for n in _shortlist}
@@ -4985,8 +5022,15 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             _retry = daily_info_retry_names(info_by, _shortlist)
             out["info_retried"] = len(_retry)
             out["info_recovered"] = 0
-            if _retry:
-                time.sleep(2)
+            # 재시도는 최대 2라운드: 야후가 순간적으로 막힌 경우 짧은
+            # 쉼으로는 복구가 안 돼(2026-12-23 재시도 33종목 중 0 복구)
+            # 2라운드는 더 길게 쉬고 다시 시도한다. 실패는 캐시에
+            # 굳히지 않으므로(_fetch_daily_info) 다음 브리핑에서도
+            # 다시 조회된다.
+            for _pause_sec in (3, 8):
+                if not _retry:
+                    break
+                time.sleep(_pause_sec)
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     _rfuts = {ex.submit(_fetch_daily_info, n): n
                               for n in _retry}
@@ -4998,6 +5042,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                         if info_row_usable(_row):
                             info_by[_rfuts[_fut]] = _row
                             out["info_recovered"] += 1
+                _retry = daily_info_retry_names(info_by, _shortlist)
             out["info_failed"] = daily_info_retry_names(info_by, _shortlist)
         _timings["info"] = round(time.time() - _t_info, 1)
         out["info_coverage"] = daily_info_coverage(info_by, _shortlist)
@@ -5086,9 +5131,17 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
         out["failed"].append("추천 종목 조회 실패")
     _timings["picks"] = round(time.time() - _t_stage, 1)
     _t_stage = time.time()
-    # 5) 추천 버킷 + 백테스트: 오늘의 버킷별 상위 종목과, 같은 규칙의
-    #    과거 월간 리밸런싱 시뮬레이션. 오늘 점수는 프리페치한 200일치로,
-    #    3년 백테스트는 최대 6시간 캐시 함수가 자체 조회해 계산한다.
+    # 연금 ETF 백테스트는 info·시총 조회가 끝난 지금 제출한다. 브리핑
+    # 맨 처음에 제출하면 프리페치·info와 야후 요청을 두고 경쟁한다.
+    # 제출 후에는 버킷 오늘 점수 계산(CPU)과 겹쳐 돌고, ETF 구간에서
+    # 수거한다.
+    _etf_bt_ex = ThreadPoolExecutor(max_workers=3)
+    _etf_bt_futs = {_etf_bt_ex.submit(_cached_etf_bucket_backtest, _bn,
+                                      backtest_cache_key(f"ETF-{_bn}", _bt_day)): _bn
+                    for _bn in ("기술적", "시황", "매크로")}
+    # 5) 추천 버킷: 오늘의 버킷별 상위 종목. 오늘 점수는 프리페치한
+    #    200일치로 계산하고, 주식 10년 백테스트는 여기서 계산하지
+    #    않는다(이미 계산된 메모 결과만 아래에서 붙인다).
     out["buckets"] = {}
     try:
         # 3) 추천 종목 조회가 실패했으면 flow_by/info_by가 없을 수 있다.
@@ -5102,8 +5155,8 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             d = fetched.get(mk)
             if d is not None and not d.empty and "Close" in d.columns:
                 macro_today[lab] = pd.Series(d["Close"]).dropna()
-        # 백테스트는 브리핑 맨 처음에 이미 제출돼 프리페치·추천 계산과
-        # 병렬로 돌고 있다(위 0-0). 여기서는 오늘 점수만 계산한다.
+        # 주식 백테스트는 데일리에서 계산하지 않는다(위 0-0). 여기서는
+        # 오늘 점수만 계산한다.
         _t_today = time.time()
         # 상대강도 전략용 시장 지수 종가 (프리페치 재사용)
         bench_today = {}
@@ -5166,30 +5219,23 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             ], ignore_index=True) if not bdf.empty else pd.DataFrame()
             out["buckets"][bucket_name] = {"rule": rule, "picks": top, "backtest": None}
         _timings["bucket_today"] = round(time.time() - _t_today, 1)
-        # 백테스트 결과 수거. 10년 백테스트는 콜드에서 오래 걸릴 수 있어
-        # 데일리 탭은 완료를 기다리지 않는다: 짧은 유예(3초) 안에 끝난
-        # 것만 담고, 나머지는 백그라운드에서 계속 계산해 6시간 캐시에
-        # 남긴다. 상세는 추천종목 탭에서 버튼으로 불러온다(캐시가
-        # 데워졌으면 즉시, 아니면 그 자리에서 계산). 오늘 추천이 빈
-        # 버킷은 백테스트를 버린다(캐시만 데워진 셈).
+        # 백테스트는 이미 계산된 메모 결과만 붙인다(계산·제출 없음).
+        # 메모에 없으면 "아직 계산 안 함" 상태로 남기고, 계산은
+        # 추천종목 탭 버튼에서만 실행한다. 데일리 조회가 10년치
+        # 다운로드와 경쟁하지 않게 하기 위함이다(위 0-0).
+        _t_bt_peek = time.time()
         out["backtest_pending"] = []
-        _done_futs, _pending_futs = _futures_wait(_bt_futs, timeout=3)
-        for _fut in _done_futs:
-            _b = _bt_futs[_fut]
-            try:
-                _bt = _fut.result()
-            except Exception:
-                _bt = None
-            if _b not in out["buckets"] or out["buckets"][_b]["picks"].empty:
+        for _b in STRATEGY_NAMES:
+            if _b not in out["buckets"] \
+                    or out["buckets"][_b]["picks"].empty:
                 continue
+            _bt = peek_bucket_backtest(
+                _b, backtest_cache_key(_b, _bt_day))
             if _bt is None:
-                out["failed"].append(f"{_b} 버킷 백테스트 데이터 부족")
-            out["buckets"][_b]["backtest"] = _bt
-        for _fut in _pending_futs:
-            _b = _bt_futs[_fut]
-            if _b in out["buckets"] and not out["buckets"][_b]["picks"].empty:
                 out["backtest_pending"].append(_b)
-        _timings["bucket_backtest"] = round(time.time() - _t_bt_submit, 1)
+            else:
+                out["buckets"][_b]["backtest"] = _bt
+        _timings["bucket_backtest"] = round(time.time() - _t_bt_peek, 1)
     except Exception:
         out["failed"].append("추천 버킷 계산 실패")
     _timings["buckets"] = round(time.time() - _t_stage, 1)
@@ -5197,8 +5243,8 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     # 6) 연금계좌용 국내상장 ETF 버킷 — 주식 추천과 완전히 분리한다.
     #    방법론은 주식 버킷과 동일(기술적/시황/매크로), 유니버스만
     #    국내상장 ETF 41개(레버리지·인버스 제외)다. 오늘 점수용 가격은
-    #    프리페치에서 이미 받아 왔고, 3년 백테스트는 브리핑 맨 처음에
-    #    제출돼 병렬로 돌고 있다(위 0-0).
+    #    프리페치에서 이미 받아 왔고, 3년 백테스트는 info 조회가 끝난
+    #    뒤(5단계 직전)에 제출돼 버킷 오늘 점수 계산과 겹쳐 돌고 있다.
     out["etf_buckets"] = {}
     out["etf_failed"] = []
     out["etf_asof"] = "기준일 미상"
@@ -5262,8 +5308,8 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             out["etf_buckets"][bucket_name] = {
                 "rule": rule, "picks": top, "backtest": None,
                 "concentration": etf_concentration_note(top)}
-        # 맨 처음에 제출한 ETF 백테스트 수거. 오늘 추천이 빈 버킷은
-        # 버린다(캐시만 데워진 셈).
+        # info 조회 뒤에 제출한 ETF 백테스트 수거. 오늘 추천이 빈
+        # 버킷은 버린다(캐시만 데워진 셈).
         for _fut in as_completed(_etf_bt_futs):
             _b = _etf_bt_futs[_fut]
             try:
@@ -5279,7 +5325,6 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
     except Exception:
         out["failed"].append("연금 ETF 버킷 계산 실패")
     _timings["etf"] = round(time.time() - _t_stage, 1)
-    _bt_ex.shutdown(wait=False)
     _etf_bt_ex.shutdown(wait=False)
     out["timings"] = _timings
     out["elapsed_sec"] = round(time.time() - _t0, 1)
@@ -5590,9 +5635,10 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
         for name in names:
             bt = (buckets.get(name) or {}).get("backtest")
             if bt is None:
-                lines.append(f"\n**{name} 전략**: 아직 계산이 끝나지 않았어요. "
-                             "추천종목 탭의 '10년 백테스트 불러오기'로 "
-                             "조회해 주세요.")
+                lines.append(f"\n**{name} 전략**: 아직 계산 안 했어요. "
+                             "데일리 조회 속도를 위해 자동 계산하지 "
+                             "않으니, 추천종목 탭의 '10년 백테스트 "
+                             "불러오기' 버튼으로 계산해 주세요.")
                 continue
             stt = bt.get("stats") or {}
             lines.append(
@@ -5797,7 +5843,7 @@ def chatbot_context_text(question, brief) -> str:
                 bt = (b or {}).get("backtest")
                 if bt is None:
                     lines.append(f"- {name} 버킷 추천: {pick_names} · 백테스트 "
-                                 "아직 준비 안 됨(추천종목 탭에서 불러오기)")
+                                 "아직 계산 안 함(추천종목 탭에서 불러오기)")
                     continue
                 stt = bt.get("stats") or {}
                 lines.append(
@@ -5976,16 +6022,23 @@ def fetch_dividend_history(ticker_yf, start_date_str):
     return df_price, divs
 
 def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
-                           limits_text):
+                           limits_text, bt_state="failed"):
     """전략 백테스트 요약+차트+상세보기 렌더링 (주식 전략·연금 ETF 공용).
 
     리밸런싱 주기 표기는 bt의 rebalance_label/period_label을 따른다
     (주식 전략 2주 간격, 연금 ETF 월말). 벤치마크 라벨과 한계 문구는
-    호출 측이 정한다."""
+    호출 측이 정한다. bt가 없을 때는 bt_state로 계산 전(not_run)과
+    실패(failed)를 구분해 표시한다."""
     if bt is None:
-        st.caption("백테스트: 아직 계산이 끝나지 않았거나 데이터가 부족합니다. "
-                   "추천종목 탭의 '10년 백테스트 불러오기' 버튼으로 조회해 주세요 "
-                   "(최대 6시간 캐시).")
+        if bt_state == "not_run":
+            st.caption(f"백테스트: {backtest_state_label('not_run')}입니다. "
+                       "데일리 조회 속도를 위해 자동 계산하지 않으니, "
+                       "추천종목 탭 상단의 '10년 백테스트 불러오기' "
+                       "버튼으로 계산해 주세요 (최대 6시간 캐시).")
+        else:
+            st.caption(f"백테스트: {backtest_state_label('failed')}입니다. "
+                       "데이터 조회 실패일 수 있으니 잠시 후 다시 "
+                       "시도해 주세요.")
         return
     _plabel = bt.get("period_label", "월")
     st.markdown(f"**백테스트 — 같은 규칙, {bt.get('rebalance_label', '월말 리밸런싱')}, "
@@ -7703,9 +7756,10 @@ with tab9:
                 _r = _hit.iloc[0]
                 return f"{_r['종목']} ({_r['버킷 점수']}점)"
             _bt = _b.get("backtest")
-            _bt_txt = ("계산 중 — 추천종목 탭에서 불러오기"
+            _bt_txt = (f"{backtest_state_label('not_run')} — "
+                       "추천종목 탭에서 불러오기"
                        if _sdef["이름"] in (brief.get("backtest_pending") or [])
-                       else "계산 실패")
+                       else "추천 계산 실패")
             if _bt is not None:
                 _stt = _bt.get("stats") or {}
                 _bt_txt = (f"누적 {pct(_stt.get('total_return'))} · "
@@ -7722,8 +7776,10 @@ with tab9:
                    "10년 시뮬레이션이며, 거래비용·세금 미반영에 현재 시총 상위 "
                    "100+100 유니버스를 10년 과거에 적용한 생존 편향이 3년보다 "
                    "훨씬 커서 수치가 크게 부풀려져 있습니다. 전략 실력으로 "
-                   "읽지 마세요. 데일리 탭은 10년 백테스트 완료를 기다리지 "
-                   "않아, 계산 중이면 추천종목 탭에서 불러와 확인하세요.")
+                   "읽지 마세요. 데일리 조회 속도와 info 성공률을 지키기 "
+                   "위해 데일리 탭에서는 10년 백테스트를 자동 계산하지 "
+                   "않습니다. '아직 계산 안 함'이면 추천종목 탭에서 "
+                   "불러와 확인하세요(이미 계산된 결과는 여기에 표시됩니다).")
         # 3-2) 연금계좌용 국내상장 ETF — 주식 추천과 섞지 않는 별도 섹션
         st.markdown("#### 🏦 연금계좌용 국내상장 ETF 추천 — 전략별 버킷")
         st.markdown("위 주식 추천과는 완전히 분리된 섹션입니다. 국내상장 ETF만으로 "
@@ -7832,35 +7888,67 @@ with tab_picks:
                    "FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         st.caption(brief.get("universe_basis") or universe_basis_caption())
         buckets = brief.get("buckets", {})
-        # 10년 백테스트는 데일리 조회에서 기다리지 않으므로, 아직 없는
+        # 10년 백테스트는 데일리 조회에서 계산하지 않으므로, 아직 없는
         # 전략은 이 탭에서 버튼을 눌렀을 때만 불러온다(6시간 캐시).
+        # 상태는 계산 전(not_run)/계산 중(running, 스피너)/완료(done)/
+        # 실패(failed)를 구분해 표시하고, 완료되면 안내를 숨긴다.
+        _bt_failed = st.session_state.setdefault("picks_bt_failed", [])
         _missing_bt = [_d["이름"] for _d in STRATEGY_DEFS
                        if (buckets.get(_d["이름"]) or {}).get("backtest") is None]
         if _missing_bt:
-            st.info(f"10년 백테스트가 아직 준비되지 않은 전략: "
-                    f"{', '.join(_missing_bt)}. 데일리 탭 속도를 위해 "
-                    "백그라운드에서 계산 중이거나 캐시가 비어 있습니다.")
+            _not_run = [_n for _n in _missing_bt if _n not in _bt_failed]
+            _failed_now = [_n for _n in _missing_bt if _n in _bt_failed]
+            if _not_run:
+                st.info(f"10년 백테스트 {backtest_state_label('not_run')}인 "
+                        f"전략: {', '.join(_not_run)}. 데일리 조회 속도와 "
+                        "info 성공률을 지키기 위해 자동 계산하지 않습니다. "
+                        "버튼을 누르면 이 탭에서 계산합니다(최대 6시간 캐시).")
+            if _failed_now:
+                st.error(f"10년 백테스트 {backtest_state_label('failed')}인 "
+                         f"전략: {', '.join(_failed_now)}. 데이터 조회 "
+                         "실패일 수 있으니 잠시 후 다시 시도해 주세요.")
             if st.button("10년 백테스트 불러오기", key="t_picks_bt_run"):
                 st.session_state["picks_bt_run"] = True
             if st.session_state.get("picks_bt_run"):
                 _bt_day = str(kst_today())
-                for _nm in _missing_bt:
+                for _nm in list(_missing_bt):
                     try:
-                        with st.spinner(f"{_nm} 전략 10년 백테스트 조회 중... "
-                                        "(캐시가 비어 있으면 전략당 수십 초, "
-                                        "전체 수 분 걸릴 수 있습니다)"):
+                        with st.spinner(
+                                f"{_nm} 전략 10년 백테스트 "
+                                f"{backtest_state_label('running')}... "
+                                "(캐시가 비어 있으면 전략당 수십 초, "
+                                "전체 수 분 걸릴 수 있습니다)"):
                             buckets.setdefault(_nm, {})["backtest"] = \
-                                _cached_bucket_backtest(
+                                compute_bucket_backtest(
                                     _nm, backtest_cache_key(_nm, _bt_day))
+                        if _nm in _bt_failed:
+                            _bt_failed.remove(_nm)
                     except Exception:
                         buckets.setdefault(_nm, {})["backtest"] = None
+                        if _nm not in _bt_failed:
+                            _bt_failed.append(_nm)
+                st.session_state["picks_bt_run"] = False
+                _missing_bt = [_d["이름"] for _d in STRATEGY_DEFS
+                               if (buckets.get(_d["이름"]) or {})
+                               .get("backtest") is None]
+                if not _missing_bt:
+                    st.success("10년 백테스트 계산 완료 — 아래 비교표와 "
+                               "전략별 상세에 반영됐습니다.")
+                else:
+                    st.error("일부 전략 백테스트 계산에 실패했습니다: "
+                             + ", ".join(_missing_bt)
+                             + ". 잠시 후 버튼으로 다시 시도해 주세요.")
         # 전략 비교 요약표
         st.markdown("#### 전략 비교 — 백테스트 요약 (2주 간격 리밸런싱, 10년)")
         _cmp_rows = []
         for _sdef in STRATEGY_DEFS:
             _bt = (buckets.get(_sdef["이름"]) or {}).get("backtest")
             if _bt is None:
-                _cmp_rows.append({"전략": _sdef["이름"], "누적 수익률": "계산 실패"})
+                _state = ("failed" if _sdef["이름"] in _bt_failed
+                          else "not_run")
+                _cmp_rows.append({"전략": _sdef["이름"],
+                                  "누적 수익률(10년)":
+                                      backtest_state_label(_state)})
                 continue
             _stt = _bt.get("stats") or {}
             _seg_map = {s["구간"]: s for s in (_bt.get("segments") or [])}
@@ -7931,7 +8019,10 @@ with tab_picks:
                 "순위 이탈 종목 제외, 10년 전 상장 전이거나 순위가 달랐던 "
                 "종목 다수, 상장 후 65거래일 미만 구간은 선정 제외). "
                 "배당 재투자 미반영(가격 수익률), 과거 성과가 미래 수익을 "
-                "보장하지 않습니다.")
+                "보장하지 않습니다.",
+                bt_state=("done" if _b.get("backtest") is not None
+                          else "failed" if _name in _bt_failed
+                          else "not_run"))
         # 전략 변경 히스토리
         st.markdown("#### 📜 전략 변경 히스토리")
         st.markdown("전략을 추가·변경·삭제할 때마다 여기에 기록합니다. "
