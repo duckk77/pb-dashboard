@@ -4,6 +4,7 @@ PB 전문 투자 대시보드 v2 - 세련된 Private Banking 스타일 리디자
 필요 패키지: streamlit, FinanceDataReader, yfinance, plotly, pandas, numpy, pykrx
 """
 import datetime
+import html as _html
 import re
 import threading
 import time
@@ -201,6 +202,53 @@ st.markdown(
         font-size:14px; line-height:1.7; color:#1E2430;
     }
     .section-note { color:#5B6472; font-size:13px; margin-top:-6px; line-height:1.6; word-break:keep-all; }
+    /* --- 데일리 카드형 개편 (2026-12-23 사용자 스크린샷 방향) --- */
+    .mkt-grid { display:grid; gap:10px; margin:6px 0 12px; }
+    .mkt-grid-primary { grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); }
+    .mkt-grid-sub { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
+    .mkt-grid-mcap { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
+    .mkt-card { border-radius:14px; padding:14px 16px; min-height:92px;
+        box-sizing:border-box; word-break:keep-all; overflow-wrap:anywhere; }
+    .mkt-card .lab { font-size:13px; opacity:.92; margin-bottom:4px; }
+    .mkt-card .val { font-size:24px; font-weight:800; line-height:1.2; letter-spacing:-.5px; }
+    .mkt-card .chg { font-size:13.5px; font-weight:700; margin-top:3px; }
+    .mkt-card .asof { font-size:11px; opacity:.75; margin-top:5px; }
+    .mkt-card.up { background:linear-gradient(135deg,#D7263D,#B71C2E); color:#FFFFFF; }
+    .mkt-card.down { background:linear-gradient(135deg,#2563C9,#1B4FA3); color:#FFFFFF; }
+    .mkt-card.flat { background:#E8EBF0; color:#1E2430; }
+    .mkt-card.failed { background:#FFFFFF; border:1px dashed #C3CAD4; color:#5B6472; }
+    .mkt-card.light { background:#FFFFFF; border:1px solid #E6E8EC; color:#1E2430;
+        box-shadow:0 1px 3px rgba(15,32,67,.05); min-height:84px; }
+    .mkt-card.light .lab { color:#5B6472; }
+    .mkt-card.light .val { font-size:20px; color:#0F2043; }
+    .mkt-card .chg.up { color:#D7263D; } .mkt-card .chg.down { color:#2563C9; }
+    .mkt-card.up .chg, .mkt-card.down .chg { color:#FFFFFF; }
+    .mcap-card .lab { font-weight:700; color:#1E2430; font-size:14px; }
+    .mcap-card .sub { font-size:11px; color:#8A93A3; white-space:nowrap;
+        overflow:hidden; text-overflow:ellipsis; }
+    .mcap-card .val { font-size:17px; }
+    .etf-bars { display:grid; grid-template-columns:1fr 1fr; gap:4px 28px;
+        background:#FFFFFF; border:1px solid #E6E8EC; border-radius:14px;
+        padding:14px 18px; margin:6px 0 12px; }
+    .etf-row { display:grid; grid-template-columns:minmax(104px,1.2fr) 1fr 58px;
+        align-items:center; gap:10px; padding:3px 0; font-size:13px; }
+    .etf-row .nm { color:#1E2430; word-break:keep-all; }
+    .etf-row .nm .tk { color:#8A93A3; font-size:11.5px; }
+    .etf-track { background:#EEF0F4; border-radius:5px; height:12px; position:relative; }
+    .etf-fill { position:absolute; top:0; bottom:0; border-radius:5px; }
+    .etf-fill.up { background:#D7263D; } .etf-fill.down { background:#2563C9; }
+    .etf-row .pc { text-align:right; font-weight:700; }
+    .etf-row .pc.up { color:#D7263D; } .etf-row .pc.down { color:#2563C9; }
+    .etf-row .pc.failed { color:#8A93A3; font-weight:400; }
+    @media (max-width: 768px) {
+        .mkt-grid-primary { grid-template-columns:repeat(2,1fr); }
+        .mkt-grid-sub, .mkt-grid-mcap { grid-template-columns:repeat(2,1fr); }
+        .mkt-card { padding:11px 12px; min-height:80px; }
+        .mkt-card .val { font-size:19px; }
+        .mkt-card.light .val { font-size:17px; }
+        .etf-bars { grid-template-columns:1fr; padding:10px 12px; }
+        .etf-row { grid-template-columns:minmax(92px,1.1fr) 1fr 54px; font-size:12.5px; }
+    }
     hr { border-color:#E6E8EC; }
     /* --- 시인성: 글자 겹침/줄바꿈 방지 --- */
     .block-container { padding-top:1.2rem; padding-bottom:2.5rem; }
@@ -1082,6 +1130,119 @@ def metric_row(items, per_row=3):
 def download_csv(df: pd.DataFrame, label: str, filename: str):
     st.download_button(label, df.to_csv().encode("utf-8-sig"),
                        file_name=filename, mime="text/csv")
+
+def _card_value_text(row) -> str:
+    """카드 값 표시 문자열. 형식별 단위(금리 %·달러·원)를 붙인다."""
+    v, fmt = row.get("값"), row.get("형식")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return "조회 실패"
+    if np.isnan(v):
+        return "조회 실패"
+    if fmt == "rate":
+        return f"{v:.2f}%"
+    if fmt == "usd":
+        return f"${v:,.2f}" if v < 1000 else f"${v:,.1f}"
+    if fmt == "krw":
+        return f"{v:,.1f}원"
+    return f"{v:,.2f}"
+
+def _card_change_text(row) -> str:
+    """카드 전일 대비 문자열. 금리는 bp, 나머지는 절대값+%. """
+    chg, diff, fmt = (row.get("전일대비(%)"), row.get("전일대비(절대)"),
+                      row.get("형식"))
+    try:
+        chg, diff = float(chg), float(diff)
+    except (TypeError, ValueError):
+        return "데이터 없음"
+    if np.isnan(chg) or np.isnan(diff):
+        return "데이터 없음"
+    if fmt == "rate":
+        return f"{diff * 100:+.0f}bp ({chg:+.2f}%)"
+    return f"{diff:+,.2f} ({chg:+.2f}%)"
+
+def render_market_cards(rows, primary=False):
+    """글로벌 마감 카드 그리드. 주요 지수는 상승 빨강/하락 파랑 채움,
+    보조 지표는 흰 카드에 등락 글자색만 입힌다. 실패는 실패 카드."""
+    if not rows:
+        st.warning("카드 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        return
+    grid = "mkt-grid-primary" if primary else "mkt-grid-sub"
+    cards = []
+    for r in rows:
+        direction = card_direction(r.get("전일대비(%)"))
+        cls = direction if primary else "light"
+        if r.get("실패"):
+            cls = "failed"
+        asof = (f"{asof_short(r['기준일'])} 종가 기준" if r.get("기준일")
+                else "기준일 미상")
+        if r.get("형식") == "rate" and r.get("기준일"):
+            asof = f"{asof_short(r['기준일'])} 결정값 기준"
+        cards.append(
+            f'<div class="mkt-card {cls}">'
+            f'<div class="lab">{_html.escape(str(r["라벨"]))}</div>'
+            f'<div class="val">{_html.escape(_card_value_text(r))}</div>'
+            f'<div class="chg {direction}">'
+            f'{_html.escape(_card_change_text(r))}</div>'
+            f'<div class="asof">{_html.escape(asof)}</div></div>')
+    st.markdown(f'<div class="mkt-grid {grid}">{"".join(cards)}</div>',
+                unsafe_allow_html=True)
+
+def render_mcap_cards(rows, market):
+    """시가총액 상위 카드 그리드 (이름·시총·등락률·가격 기준일)."""
+    if not rows:
+        st.info("시가총액 카드를 불러오지 못했습니다.")
+        return
+    cards = []
+    for r in rows:
+        direction = card_direction(r.get("전일대비(%)"))
+        name = r["종목"]
+        sub = US_COMPANY_NAME.get(name, "") if market == "미국" else ""
+        try:
+            chg_txt = f"{float(r['전일대비(%)']):+.2f}%"
+        except (TypeError, ValueError):
+            chg_txt = "등락률 없음"
+        if isinstance(r.get("전일대비(%)"), float) \
+                and np.isnan(r["전일대비(%)"]):
+            chg_txt = "등락률 없음"
+        asof = (f"가격 {asof_short(r['기준일'])} 종가" if r.get("기준일")
+                else "가격 기준일 미상")
+        cards.append(
+            f'<div class="mkt-card light mcap-card">'
+            f'<div class="lab">{_html.escape(str(name))}</div>'
+            + (f'<div class="sub">{_html.escape(sub)}</div>' if sub else "")
+            + f'<div class="val">{_html.escape(r["시가총액표시"])}</div>'
+            f'<div class="chg {direction}">{_html.escape(chg_txt)}</div>'
+            f'<div class="asof">{_html.escape(asof)}</div></div>')
+    st.markdown(f'<div class="mkt-grid mkt-grid-mcap">{"".join(cards)}</div>',
+                unsafe_allow_html=True)
+
+def render_sector_etf_bars(rows):
+    """美 섹터·테마 ETF 등락 바. 0 기준 양쪽으로 뻗는 바 + 수치 표기."""
+    if not rows:
+        st.info("섹터·테마 ETF 데이터를 불러오지 못했습니다.")
+        return
+    parts = []
+    for r in rows:
+        direction = card_direction(r.get("전일대비(%)"))
+        if r.get("실패"):
+            bar = ""
+            pc = '<div class="pc failed">조회 실패</div>'
+        else:
+            width = max(2.0, float(r.get("바길이(%)") or 0) / 2)
+            left = 50 if direction == "up" else 50 - width
+            bar = (f'<div class="etf-fill {direction}" '
+                   f'style="left:{left:.1f}%;width:{width:.1f}%"></div>')
+            pc = (f'<div class="pc {direction}">'
+                  f'{float(r["전일대비(%)"]):+.2f}%</div>')
+        parts.append(
+            f'<div class="etf-row"><div class="nm">'
+            f'{_html.escape(str(r["이름"]))} '
+            f'<span class="tk">{_html.escape(str(r["티커"]))}</span></div>'
+            f'<div class="etf-track">{bar}</div>{pc}</div>')
+    st.markdown(f'<div class="etf-bars">{"".join(parts)}</div>',
+                unsafe_allow_html=True)
 
 def pct(x, digits=2):
     return "—" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x*100:+.{digits}f}%"
@@ -3426,6 +3587,131 @@ DAILY_BUCKET_MACRO = {"미국 10년물 금리": "미국 10년물 국채금리",
                       "VIX": "VIX (공포지수)", "WTI 선물": "WTI 원유 선물",
                       "반도체 SOX": "필라델피아 반도체 지수"}
 
+# 데일리 상단 카드 개편 (2026-12-23 사용자 스크린샷 방향):
+# 글로벌 마감 주요 지수는 상승 빨강/하락 파랑 채움 카드, 보조 지표는
+# 흰 카드. 전부 실데이터(야후/FRED)이며 조회 실패는 실패 카드로 드러낸다.
+# (화면 라벨, fetch 이름, 표시 형식) — 형식: index/rate/usd/krw/num
+GLOBAL_CLOSE_PRIMARY = [
+    ("다우", "^DJI", "index"), ("나스닥", "^IXIC", "index"),
+    ("S&P500", "^GSPC", "index"),
+    ("필라델피아 반도체", "필라델피아 반도체 지수", "index"),
+]
+GLOBAL_CLOSE_SECONDARY = [
+    ("KOSPI", "^KS11", "index"), ("KOSDAQ", "^KQ11", "index"),
+    ("美 10년물 금리", "미국 10년물 국채금리", "rate"),
+    ("VIX", "VIX (공포지수)", "num"),
+    ("달러인덱스", "달러 인덱스 (DXY)", "num"),
+    ("달러/원", "원/달러 환율", "krw"),
+    ("WTI 선물", "WTI 원유 선물", "usd"),
+    ("브렌트 선물", "브렌트유 선물 (Brent)", "usd"),
+    ("금 선물", "금 선물 (Gold)", "usd"),
+]
+# 美 섹터·테마 ETF 전일 등락 바 (스크린샷 종목 + XLK/XLB/XRT).
+# (티커, 한글 이름) — 등락률은 야후 종가 전일 대비, 기준일 명시.
+SECTOR_THEME_ETFS = [
+    ("ITA", "항공우주/방위"), ("XLE", "에너지"), ("XLC", "통신"),
+    ("CIBR", "사이버보안"), ("ARKX", "우주 개발"), ("LIT", "리튬"),
+    ("XLI", "산업재"), ("XLU", "유틸리티"), ("XLF", "금융"),
+    ("XLV", "헬스케어"), ("XLK", "기술"), ("VGT", "IT"),
+    ("VNQ", "부동산/REITs"), ("DRAM", "반도체(메모리)"),
+    ("QQQ", "Nasdaq 100"), ("XLY", "임의 소비재"),
+    ("XLP", "필수 소비재"), ("SOXX", "반도체"), ("ITB", "주택 건설"),
+    ("BITQ", "가상화폐"), ("XLB", "소재"), ("XRT", "소매"),
+]
+# 시가총액 상위 카드: 유니버스 스냅샷 순위 앞쪽 N종목의 현재 시총.
+MCAP_CARD_N = 12
+
+def card_direction(chg_pct) -> str:
+    """등락률 -> up/down/flat/failed (한국식 색상 결정용)."""
+    try:
+        v = float(chg_pct)
+    except (TypeError, ValueError):
+        return "failed"
+    if np.isnan(v):
+        return "failed"
+    return "up" if v > 0 else ("down" if v < 0 else "flat")
+
+def daily_card_rows(close_df, spec) -> list:
+    """종가표 + 카드 스펙 -> 카드 행 목록(스펙 순서 유지).
+
+    조회 실패·데이터 부족 자산도 빼지 않고 실패 행으로 남긴다 —
+    빈칸으로 사라지면 조회가 안 된 건지 원래 없는 건지 구분이 안 된다."""
+    rows = []
+    for label, fetch_name, fmt in spec:
+        row = {"라벨": label, "형식": fmt, "값": np.nan,
+               "전일대비(%)": np.nan, "전일대비(절대)": np.nan,
+               "기준일": None, "실패": True}
+        try:
+            if close_df is not None and fetch_name in close_df.columns:
+                s = pd.Series(close_df[fetch_name]).dropna()
+                if len(s) >= 2:
+                    last, prev = float(s.iloc[-1]), float(s.iloc[-2])
+                    row.update({"값": last, "전일대비(절대)": last - prev,
+                                "전일대비(%)": (last / prev - 1) * 100
+                                if prev != 0 else np.nan,
+                                "기준일": s.index[-1].strftime("%Y-%m-%d"),
+                                "실패": False})
+        except Exception:
+            pass
+        rows.append(row)
+    return rows
+
+def sector_etf_bar_rows(close_df, spec=SECTOR_THEME_ETFS) -> list:
+    """섹터·테마 ETF 등락 바 행: 등락률 내림차순, 실패는 맨 뒤.
+
+    바 길이는 최대 절대 등락률 대비 비율(%)이라 종목 간 상대 크기만
+    보여준다(축 왜곡 없음, 수치는 옆에 그대로 표기)."""
+    rows = daily_card_rows(close_df, [(f"{name} {tk}", tk, "etf")
+                                      for tk, name in spec])
+    for row, (tk, name) in zip(rows, spec):
+        row["티커"], row["이름"] = tk, name
+    ok = [r for r in rows if not r["실패"]]
+    failed = [r for r in rows if r["실패"]]
+    ok.sort(key=lambda r: -r["전일대비(%)"])
+    max_abs = max((abs(r["전일대비(%)"]) for r in ok), default=0) or 1.0
+    for r in ok:
+        r["바길이(%)"] = abs(r["전일대비(%)"]) / max_abs * 100
+    for r in failed:
+        r["바길이(%)"] = 0.0
+    return ok + failed
+
+def format_mcap(value, market: str) -> str:
+    """시총 표시: 해외 조달러, 국내 조원. 결측이면 조회 실패 문구."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "조회 실패"
+    if np.isnan(v) or v <= 0:
+        return "조회 실패"
+    if market == "미국":
+        return f"{v / 1e12:.2f}조$"
+    jo = v / 1e12
+    return f"{jo:,.0f}조원" if jo >= 100 else f"{jo:,.1f}조원"
+
+def mcap_card_rows(names, info_by, chg_by, market: str) -> list:
+    """시가총액 상위 카드 행: 현재 시총 내림차순, 시총 실패는 맨 뒤.
+
+    names는 유니버스 스냅샷 순위 앞쪽 종목, info_by는 야후 info 행
+    (marketCap은 종목 통화 단위: 해외 USD, 국내 KRW), chg_by는
+    {종목: (전일대비%, 기준일)}."""
+    rows = []
+    for name in names:
+        info = (info_by or {}).get(name) or {}
+        mcap = info.get("marketCap")
+        try:
+            mcap = float(mcap)
+        except (TypeError, ValueError):
+            mcap = np.nan
+        chg, asof = (chg_by or {}).get(name, (np.nan, None))
+        rows.append({"종목": name, "시장": market, "시가총액": mcap,
+                     "시가총액표시": format_mcap(mcap, market),
+                     "전일대비(%)": chg, "기준일": asof,
+                     "실패": format_mcap(mcap, market) == "조회 실패"})
+    rows.sort(key=lambda r: (r["실패"],
+                             -(r["시가총액"] if not np.isnan(r["시가총액"])
+                               else 0)))
+    return rows
+
 # 연금계좌용 국내상장 ETF 유니버스: (ETF명, 종목코드, 자산군).
 # 2026-12-16 네이버 etfAnalysis 실조회로 이름·코드를, 야후 차트 API로
 # 가격 히스토리를 전부 검증했다. 해외상장 ETF는 넣지 않고, 레버리지·
@@ -3555,6 +3841,14 @@ def daily_prefetch_plan():
             plan[name] = days
     for _, name in DAILY_INDEX:
         _need(name, 30)
+    # 글로벌 마감 카드·섹터 ETF 바: 전일 대비만 필요해 30일이면 충분하다.
+    # 대부분 이미 다른 구간(레짐 450일 등)에 있어 추가 조회는 브렌트·
+    # 섹터 ETF 22개뿐이고, 일괄 다운로드 한 청크로 들어간다.
+    for _lab, _fetch_name, _fmt in (GLOBAL_CLOSE_PRIMARY
+                                    + GLOBAL_CLOSE_SECONDARY):
+        _need(_fetch_name, 30)
+    for _tk, _nm in SECTOR_THEME_ETFS:
+        _need(_tk, 30)
     for _, macro_key, _, _ in REGIME_FACTORS:
         if macro_key != "구리/금":
             _need(macro_key, DAILY_REGIME_DAYS)
@@ -3601,6 +3895,7 @@ def format_section_timings(timings: dict) -> str:
     중복이라 표시하지 않는다."""
     timings = timings or {}
     labels = [("price", "가격 조회"), ("info", "info 조회"),
+              ("mcap", "시총 카드 info"),
               ("index_regime", "지수·레짐"), ("picks", "추천 계산"),
               ("bucket_today", "버킷 오늘 점수"),
               ("bucket_backtest", "버킷 백테스트(3년 조회 포함, 처음부터 병렬)"),
@@ -3787,6 +4082,9 @@ def _fetch_daily_info_once(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v14-daily-cards: 데일리 상단 카드 개편(글로벌 마감·시가총액 상위·
+#   美 섹터·테마 ETF 바) + 카드 데이터 포함으로 브리핑 캐시 무효화.
+#   백테스트 산식은 동일하다.
 # v13-info-retry: info 성공 행만 6시간 캐시(실패 미캐시),
 #   info 워커 8->4 + 실패 종목 워커 2개 재시도, 실패/복구 캡션.
 #   2026-12-18 라이브 미국 info 전멸(30/60) 대응. 산식 동일.
@@ -3800,7 +4098,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v13-info-retry"
+BACKTEST_CACHE_VERSION = "v14-daily-cards"
 
 def backtest_cache_key(bucket_name, day) -> str:
     """버킷 백테스트 캐시 키: 버킷 + 날짜(KST) + 로직 버전. 백테스트는
@@ -4030,6 +4328,29 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             out["index_asof"] = frame_asof_label(idx_df)
     except Exception:
         out["failed"].append("지수 조회 실패")
+    # 1-1) 글로벌 마감 카드 + 섹터·테마 ETF 바 (프리페치 재사용, 추가 조회 없음)
+    try:
+        _card_names = [n for _, n, _ in (GLOBAL_CLOSE_PRIMARY
+                                         + GLOBAL_CLOSE_SECONDARY)]
+        _card_df = _close_frame_from(fetched, _card_names, days=30)
+        out["global_primary"] = daily_card_rows(_card_df,
+                                                GLOBAL_CLOSE_PRIMARY)
+        out["global_secondary"] = daily_card_rows(_card_df,
+                                                  GLOBAL_CLOSE_SECONDARY)
+        _etf_df = _close_frame_from(
+            fetched, [tk for tk, _ in SECTOR_THEME_ETFS], days=30)
+        out["sector_etf_rows"] = sector_etf_bar_rows(_etf_df)
+        _etf_asofs = [r["기준일"] for r in out["sector_etf_rows"]
+                      if r["기준일"]]
+        out["sector_etf_asof"] = (f"{max(_etf_asofs)} 종가 기준"
+                                  if _etf_asofs else "기준일 미상")
+    except Exception:
+        out["global_primary"] = daily_card_rows(None, GLOBAL_CLOSE_PRIMARY)
+        out["global_secondary"] = daily_card_rows(None,
+                                                  GLOBAL_CLOSE_SECONDARY)
+        out["sector_etf_rows"] = sector_etf_bar_rows(None)
+        out["sector_etf_asof"] = "기준일 미상"
+        out["failed"].append("글로벌 마감 카드 계산 실패")
     # 2) 레짐 점수 요약 — 탭2와 같은 팩터·계산 재사용 (450일, 프리페치 재사용)
     try:
         fetch_keys = [mk for _, mk, _, _ in REGIME_FACTORS if mk != "구리/금"] + ["구리 선물 (Copper)"]
@@ -4206,6 +4527,41 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                 out["kr_flow_check"] = daily_kr_flow_check(
                     out["picks_kr"], _inv_table)
                 out["kr_flow_failed"] = _inv_failed
+            # 4-1) 시가총액 상위 카드: 스냅샷 순위 앞쪽 12+12종목.
+            # info는 추천 shortlist에 이미 있는 종목을 재사용하고,
+            # 빠진 종목만 추가 조회한다(성공 행 6시간 캐시라 재조회
+            # 때는 대부분 캐시 히트). 등락률은 받아 둔 가격 재사용.
+            _t_mcap = time.time()
+            try:
+                _mcap_us_names = DAILY_UNIVERSE_US[:MCAP_CARD_N]
+                _mcap_kr_names = DAILY_UNIVERSE_KR[:MCAP_CARD_N]
+                _mcap_need = [n for n in _mcap_us_names + _mcap_kr_names
+                              if not (info_by.get(n) or {}).get("marketCap")]
+                if _mcap_need:
+                    with ThreadPoolExecutor(max_workers=4) as ex:
+                        _mfuts = {ex.submit(_fetch_daily_info, n): n
+                                  for n in _mcap_need}
+                        for _fut in as_completed(_mfuts):
+                            try:
+                                _row = _fut.result()
+                            except Exception:
+                                _row = None
+                            if _row:
+                                info_by[_mfuts[_fut]] = _row
+                _chg_rows = daily_index_rows(prices)
+                _chg_by = {r["자산"]: (r["전일 대비(%)"], r["기준일"])
+                           for _, r in _chg_rows.iterrows()}
+                out["mcap_us"] = mcap_card_rows(_mcap_us_names, info_by,
+                                                _chg_by, "미국")
+                out["mcap_kr"] = mcap_card_rows(_mcap_kr_names, info_by,
+                                                _chg_by, "한국")
+            except Exception:
+                out["mcap_us"] = mcap_card_rows(DAILY_UNIVERSE_US[:MCAP_CARD_N],
+                                                {}, {}, "미국")
+                out["mcap_kr"] = mcap_card_rows(DAILY_UNIVERSE_KR[:MCAP_CARD_N],
+                                                {}, {}, "한국")
+                out["failed"].append("시가총액 카드 조회 실패")
+            _timings["mcap"] = round(time.time() - _t_mcap, 1)
     except Exception:
         out["failed"].append("추천 종목 조회 실패")
     _timings["picks"] = round(time.time() - _t_stage, 1)
@@ -6638,21 +6994,29 @@ with tab9:
                    + "밸류에이션 info와 FRED 금리·스프레드·WTI 현물가는 최대 6시간 캐시"
                    + "(한국 종목 info 결측은 네이버 금융 보완) · "
                    + "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
-        # 1) 오늘 시장 한눈에
-        st.markdown("#### 오늘 시장 한눈에")
-        if brief["index_rows"].empty:
-            st.warning("지수 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        else:
-            items = []
-            for _, r in brief["index_rows"].iterrows():
-                chg = r["전일 대비(%)"]
-                delta = "—" if np.isnan(chg) else f"{chg:+.2f}%"
-                val = f"{r['현재값']:,.2f}"
-                items.append((f"{r['자산']} ({asof_label(r.get('기준일'))})", val, delta))
-            metric_row(items, per_row=3)
-            st.caption("카드 이름 옆 날짜가 각 지수의 기준일입니다 — 미국 지수는 한국보다 하루 전 종가일 수 있습니다. "
-                       "WTI 현물은 FRED 현물가라, 글로벌 비교 탭 레짐의 WTI 선물(CL=F)과 값·기준일이 다를 수 있습니다. "
-                       "금 선물은 GC=F 선물 종가 기준입니다.")
+        # 1) 글로벌 마감 카드 (2026-12-23 개편: 밝은 카드형)
+        st.markdown("#### 🌐 글로벌 마감")
+        st.caption(f"지수 {brief.get('index_asof', '기준일 미상')} · 카드마다 기준일을 적었습니다 — "
+                   "미국 지수는 한국보다 하루 전 종가일 수 있습니다. "
+                   "WTI·브렌트·금은 선물 종가, 미 10년물은 FRED 결정값 기준입니다. "
+                   "출처: Yahoo Finance · FinanceDataReader(FRED)")
+        render_market_cards(brief.get("global_primary"), primary=True)
+        render_market_cards(brief.get("global_secondary"))
+        # 1-1) 시가총액 상위 카드
+        st.markdown("#### 💰 시가총액 상위")
+        st.caption(f"유니버스 스냅샷({UNIVERSE_SNAPSHOT_DATE} 순위) 앞쪽 {MCAP_CARD_N}종목의 "
+                   "현재 시가총액 순으로 정렬했습니다. 시총은 Yahoo info(해외 달러·국내 원화, "
+                   "성공 행 최대 6시간 캐시), 등락률은 카드의 가격 기준일 종가 전일 대비입니다. "
+                   "스냅샷 밖 종목이 순위에 새로 들어왔으면 반영되지 않습니다.")
+        st.markdown("##### 🇺🇸 해외 (미국 상장)")
+        render_mcap_cards(brief.get("mcap_us"), "미국")
+        st.markdown("##### 🇰🇷 국내")
+        render_mcap_cards(brief.get("mcap_kr"), "한국")
+        # 1-2) 美 섹터·테마 ETF 등락 바
+        st.markdown("#### 🇺🇸 美 섹터·테마 ETF")
+        st.caption(f"전일 대비 등락률 정렬 · {brief.get('sector_etf_asof', '기준일 미상')} · "
+                   "바 길이는 최대 등락률 대비 상대 크기입니다. 출처: Yahoo Finance 종가")
+        render_sector_etf_bars(brief.get("sector_etf_rows"))
         # 2) 오늘의 레짐 한 줄 요약 (탭2와 같은 계산 재사용)
         st.markdown("#### 오늘의 레짐 한 줄 요약")
         rs = brief["regime_score"]
