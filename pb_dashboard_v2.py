@@ -4456,7 +4456,8 @@ def daily_info_coverage(info_by: dict, names) -> dict:
             "fwd_per": sum(1 for r in rows if _has(r, "forwardPE")),
             "roe": sum(1 for r in rows if _has(r, "returnOnEquity")),
             "naver": sum(1 for r in rows
-                         if r and "네이버" in str(r.get("데이터 출처", "")))}
+                         if r and "네이버" in str(r.get("데이터 출처", ""))),
+            "stale": sum(1 for r in rows if r and r.get("info_stale"))}
 
 def info_row_usable(row) -> bool:
     """info 행이 추천 표에 쓸 만한지: Fwd PER·ROE 중 하나라도 실수치.
@@ -4505,7 +4506,11 @@ def daily_info_shortlist(prelim_rows, flow_rows=None,
 # 실패는 캐시하지 않아 다음 브리핑에서 다시 시도한다.
 _DAILY_INFO_CACHE = {}
 _DAILY_INFO_CACHE_LOCK = threading.Lock()
-DAILY_INFO_CACHE_TTL_SEC = 6 * 3600
+DAILY_INFO_CACHE_TTL_SEC = 24 * 3600
+# 만료 캐시라도 야후 차단 중에는 마지막 성공 값을 기준일과 함께
+# 보여주는 편이 빈칸보다 낫다(최대 7일). 신선한 값으로 위장하지
+# 않도록 행에 info_stale 표시를 남긴다.
+DAILY_INFO_STALE_MAX_SEC = 7 * 24 * 3600
 
 def _fetch_daily_info(name, need_mcap=False):
     """추천 점수용 밸류에이션 info 1종목(성공 행만 6시간 캐시).
@@ -4523,7 +4528,77 @@ def _fetch_daily_info(name, need_mcap=False):
     if info_row_usable(row) or (row and row.get("marketCap")):
         with _DAILY_INFO_CACHE_LOCK:
             _DAILY_INFO_CACHE[name] = (now, dict(row))
+        return row
+    # 조회 실패: 만료된 마지막 성공 캐시가 있으면 기준일 표시와 함께
+    # 돌려준다(야후 일시 차단 중 빈칸 방지).
+    with _DAILY_INFO_CACHE_LOCK:
+        hit = _DAILY_INFO_CACHE.get(name)
+    if hit and now - hit[0] < DAILY_INFO_STALE_MAX_SEC:
+        _stale = dict(hit[1])
+        _stale["info_stale"] = True
+        _stale["info_cached_at"] = hit[0]
+        return _stale
     return row
+
+def naver_worldstock_row(name, finance, basic=None):
+    """네이버 해외주식 연간 재무 -> 데일리 info 행(screener 형식).
+
+    야후 info가 해외 종목에서 통째로 막히는 경우(2026-12-23 라이브
+    info 29/61, 성공분이 한국 종목 수와 일치)의 폴백이다. 가장
+    최근 연도 열의 PER을 Fwd PER 자리에 쓰고(미래 회계연도 열은
+    추정 실적 기준), ROE는 같은 열 PBR/PER로 계산한다
+    (EPS/BVPS = ROE). 열 기준일을 행에 남겨 출처를 밝힌다."""
+    rows = {r.get("title"): r.get("columns") or {}
+            for r in (finance or {}).get("rowList") or []}
+    per_cols = rows.get("PER") or {}
+    dates = sorted(per_cols.keys())
+    if not dates:
+        return None
+    def _val(title, date):
+        v = ((rows.get(title) or {}).get(date) or {}).get("value")
+        try:
+            return float(str(v).replace(",", ""))
+        except (TypeError, ValueError):
+            return np.nan
+    date = dates[-1]
+    per, pbr = _val("PER", date), _val("PBR", date)
+    if not (isinstance(per, float) and 0.5 < per < 500):
+        per = np.nan
+    roe = (pbr / per * 100) if (isinstance(pbr, float)
+                                and isinstance(per, float)
+                                and not np.isnan(pbr) and not np.isnan(per)
+                                and per > 0) else np.nan
+    if isinstance(roe, float) and not (-200 < roe < 500):
+        roe = np.nan
+    mcap = np.nan
+    try:
+        mcap = float((basic or {}).get("marketValueFullRaw"))
+    except (TypeError, ValueError):
+        pass
+    if np.isnan(per) and np.isnan(roe) and np.isnan(mcap):
+        return None
+    return {"종목명": name, "forwardPE": per, "priceToBook": pbr,
+            "returnOnEquity": roe,
+            "dividendYield": _val("배당수익률", date),
+            "marketCap": mcap,
+            "데이터 출처": f"네이버 해외주식 재무({date} 연도 열)",
+            "info_asof": date}
+
+def fetch_naver_worldstock_info(name):
+    """해외 종목 네이버 폴백 조회. 로이터 코드가 NYSE는 티커 그대로,
+    NASDAQ은 '.O' 접미사가 붙어 두 형식을 차례로 시도한다."""
+    ticker = get_yf_ticker(name)
+    for code in (ticker, f"{ticker}.O"):
+        finance = _naver_get_json(
+            f"https://api.stock.naver.com/stock/{code}/finance/annual")
+        if not finance or not finance.get("rowList"):
+            continue
+        basic = _naver_get_json(
+            f"https://api.stock.naver.com/stock/{code}/basic")
+        row = naver_worldstock_row(name, finance, basic)
+        if row:
+            return row
+    return None
 
 def _fetch_daily_info_once(name):
     """info 1종목 실조회 1회(Yahoo, 한국 종목은 네이버 결측 보완)."""
@@ -4555,6 +4630,26 @@ def _fetch_daily_info_once(name):
             row = merge_daily_info_row(row, naver_row)
         except Exception:
             pass  # 네이버도 실패하면 Yahoo 행(결측 포함) 그대로
+    if not code and not info_row_usable(row):
+        # 해외 종목: 야후 info가 막히면 네이버 해외주식 재무로 보완.
+        try:
+            naver_row = fetch_naver_worldstock_info(name)
+        except Exception:
+            naver_row = None
+        if naver_row:
+            if row:
+                merged = dict(row)
+                for k, v in naver_row.items():
+                    cur = merged.get(k)
+                    if cur is None or (isinstance(cur, float)
+                                       and np.isnan(cur)):
+                        merged[k] = v
+                merged["데이터 출처"] = (
+                    f"{row.get('데이터 출처', '')}+네이버 해외주식"
+                ).lstrip("+")
+                row = merged
+            else:
+                row = naver_row
     return row
 
 # 백테스트 계산 로직·반환 구조가 바뀌면 이 버전을 올린다. 캐시 키에
@@ -4604,7 +4699,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v17-daily-no-backtest-compete"
+BACKTEST_CACHE_VERSION = "v18-info-naver-worldstock"
 # 주식 전략 백테스트 기간(년). 연금 ETF는 상장 기간이 짧은 ETF가 많아
 # 3년을 유지한다(사용자 지시는 추천 전략 백테스트 10년 연장).
 STRATEGY_BACKTEST_YEARS = 10
@@ -7633,6 +7728,7 @@ with tab9:
                    + (lambda c: (f"info(1차 상위 후보) 성공 {c['ok']}/{c['total']}"
                                  f"(Fwd PER {c['fwd_per']}·ROE {c['roe']}"
                                  + (f"·네이버 보완 {c['naver']}" if c["naver"] else "")
+                                 + (f"·만료 캐시 {c.get('stale', 0)}" if c.get("stale") else "")
                                  + (f"·실패 재시도 {brief.get('info_retried', 0)}종목"
                                     f" 중 {brief.get('info_recovered', 0)}종목 복구"
                                     if brief.get("info_retried") else "")
@@ -7642,8 +7738,8 @@ with tab9:
                                  + ") · ") if c else "")(brief.get("info_coverage"))
                    + f"야후 일괄 조회 청크 {YAHOO_BULK_CHUNK_SIZE}개·동시 최대 "
                    + f"{YAHOO_BULK_MAX_CONCURRENT}개 제한 · "
-                   + "밸류에이션 info와 FRED 금리·스프레드·WTI 현물가는 최대 6시간 캐시"
-                   + "(한국 종목 info 결측은 네이버 금융 보완) · "
+                   + "밸류에이션 info 성공 행은 24시간 캐시(실패 시 만료 캐시를 기준일 표시와 함께 재사용), FRED 금리·스프레드·WTI 현물가는 최대 6시간 캐시"
+                   + "(한국 종목은 네이버 금융, 해외 종목 야후 info 실패 시 네이버 해외주식 재무 최근 연도 열로 보완·ROE는 PBR/PER 계산) · "
                    + "출처: Yahoo Finance · FinanceDataReader(FRED) · 수급 지표는 가격·거래량 기반 프록시")
         # 1) 글로벌 마감 카드 (2026-12-23 개편: 밝은 카드형)
         st.markdown("#### 🌐 글로벌 마감")
