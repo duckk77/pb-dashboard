@@ -371,7 +371,8 @@ with st.sidebar:
             st.session_state[_lk] = use_log_scale
         st.session_state["_log_global_prev"] = use_log_scale
     st.markdown("---")
-    st.caption("데이터: Yahoo Finance · FinanceDataReader(FRED/KRX) · pykrx")
+    st.caption("데이터: Yahoo Finance · FinanceDataReader(FRED/KRX) · pykrx · "
+               "네이버 금융(한국 종목·해외주식 재무 폴백)")
     st.caption("색상 관례: 상승 빨강 / 하락 파랑 (국내 기준)")
     st.caption("지표 옆 작은 글씨는 기준일입니다 — 실시간이 아니라 전일 종가/당일 결정값 기준입니다.")
 freq_map = {"일봉": "D", "주봉": "W", "월봉": "ME", "연봉": "YE"}
@@ -4584,20 +4585,62 @@ def naver_worldstock_row(name, finance, basic=None):
             "데이터 출처": f"네이버 해외주식 재무({date} 연도 열)",
             "info_asof": date}
 
+def naver_worldstock_codes(ticker):
+    """네이버 해외주식 로이터 코드 후보(우선순위 순).
+
+    2026-12-23 라이브 info 최종 실패 6종목(BRK-B·ANET·ABBV·SONY 등)
+    원인: 코드 형식이 종목마다 다르다. NYSE 일부는 티커 그대로(DIS),
+    NASDAQ은 '.O'(AAPL.O·SPCX.O·ANT.O), NYSE 일부는 '.K'(ABBV.K·
+    ANET.K·SONY.K, 자동완성 API로 확인), 클래스주는 소문자 접미사
+    (BRK-B -> BRKb). 틀린 코드는 409를 반환한다."""
+    codes = []
+    if "-" in ticker:
+        base, cls = ticker.rsplit("-", 1)
+        if len(cls) == 1 and cls.isalpha():
+            codes.append(f"{base}{cls.lower()}")
+    codes += [ticker, f"{ticker}.O", f"{ticker}.K"]
+    out = []
+    for c in codes:
+        if c not in out:
+            out.append(c)
+    return out
+
+def _naver_worldstock_code_via_search(ticker):
+    """후보 코드가 전부 실패하면 네이버 자동완성으로 로이터 코드를
+    찾는다. 티커가 정확히 일치하는 미국 상장 항목만 쓴다."""
+    import urllib.parse
+    payload = _naver_get_json(
+        "https://ac.stock.naver.com/ac?q="
+        + urllib.parse.quote(ticker) + "&target=stock")
+    for item in (payload or {}).get("items") or []:
+        if item.get("code") == ticker and item.get("nationCode") == "USA":
+            return item.get("reutersCode")
+    return None
+
 def fetch_naver_worldstock_info(name):
-    """해외 종목 네이버 폴백 조회. 로이터 코드가 NYSE는 티커 그대로,
-    NASDAQ은 '.O' 접미사가 붙어 두 형식을 차례로 시도한다."""
+    """해외 종목 네이버 폴백 조회. 로이터 코드 후보를 차례로 시도하고,
+    전부 실패하면 자동완성 검색으로 찾은 코드를 마지막으로 시도한다."""
     ticker = get_yf_ticker(name)
-    for code in (ticker, f"{ticker}.O"):
-        finance = _naver_get_json(
-            f"https://api.stock.naver.com/stock/{code}/finance/annual")
-        if not finance or not finance.get("rowList"):
-            continue
-        basic = _naver_get_json(
-            f"https://api.stock.naver.com/stock/{code}/basic")
-        row = naver_worldstock_row(name, finance, basic)
-        if row:
-            return row
+    codes = naver_worldstock_codes(ticker)
+    for attempt in range(2):
+        for code in codes:
+            finance = _naver_get_json(
+                f"https://api.stock.naver.com/stock/{code}/finance/annual")
+            if not finance or not finance.get("rowList"):
+                continue
+            basic = _naver_get_json(
+                f"https://api.stock.naver.com/stock/{code}/basic")
+            row = naver_worldstock_row(name, finance, basic)
+            if row:
+                return row
+        # 후보가 전부 실패한 뒤에만 자동완성으로 코드를 찾아 재시도
+        # (성공하는 종목에 검색 호출을 더하지 않기 위함).
+        if attempt == 0 and ticker:
+            searched = _naver_worldstock_code_via_search(ticker)
+            if searched and searched not in codes:
+                codes = [searched]
+                continue
+        break
     return None
 
 def _fetch_daily_info_once(name):
@@ -4630,8 +4673,10 @@ def _fetch_daily_info_once(name):
             row = merge_daily_info_row(row, naver_row)
         except Exception:
             pass  # 네이버도 실패하면 Yahoo 행(결측 포함) 그대로
-    if not code and not info_row_usable(row):
-        # 해외 종목: 야후 info가 막히면 네이버 해외주식 재무로 보완.
+    if not code and (not info_row_usable(row)
+                     or _missing(row, "marketCap")):
+        # 해외 종목: 야후 info가 막히거나 시총이 비면(SPCX·ANT 시총
+        # 카드 조회 실패) 네이버 해외주식 재무로 결측만 보완.
         try:
             naver_row = fetch_naver_worldstock_info(name)
         except Exception:
@@ -4668,6 +4713,10 @@ def _fetch_daily_info_once(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v19-naver-reuters-codes: 네이버 해외주식 로이터 코드 후보 확장
+#   (.K·클래스주 소문자·자동완성 폴백, BRK-B/ABBV/ANET/SONY 실패
+#   수정), 시총 결측 시에도 네이버 보완(SPCX·ANT 카드), 출처 캡션·
+#   사이드바 표기를 실제 보완 경로와 일치. 백테스트 산식 동일.
 # v17-daily-no-backtest-compete: 데일리 조회에서 주식 10년 백테스트를
 #   제출하지 않는다(2026-12-23 라이브 콜드 116초·info 29/61 급락 —
 #   백테스트 일괄 다운로드가 프리페치·info와 야후 요청을 두고 경쟁).
@@ -4699,7 +4748,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v18-info-naver-worldstock"
+BACKTEST_CACHE_VERSION = "v19-naver-reuters-codes"
 # 주식 전략 백테스트 기간(년). 연금 ETF는 상장 기간이 짧은 ETF가 많아
 # 3년을 유지한다(사용자 지시는 추천 전략 백테스트 10년 연장).
 STRATEGY_BACKTEST_YEARS = 10
@@ -7733,7 +7782,11 @@ with tab9:
                                     f" 중 {brief.get('info_recovered', 0)}종목 복구"
                                     if brief.get("info_retried") else "")
                                  + (f"·최종 실패 {len(brief['info_failed'])}종목"
-                                    f"({', '.join(brief['info_failed'][:5])})"
+                                    f"({', '.join(brief['info_failed'][:5])}"
+                                    + (f" 외 {len(brief['info_failed']) - 5}종목"
+                                       if len(brief['info_failed']) > 5
+                                       else "")
+                                    + ")"
                                     if brief.get("info_failed") else "")
                                  + ") · ") if c else "")(brief.get("info_coverage"))
                    + f"야후 일괄 조회 청크 {YAHOO_BULK_CHUNK_SIZE}개·동시 최대 "
@@ -7753,7 +7806,8 @@ with tab9:
         st.markdown("#### 💰 시가총액 상위")
         st.caption(f"유니버스 스냅샷({UNIVERSE_SNAPSHOT_DATE} 순위) 앞쪽 {MCAP_CARD_N}종목의 "
                    "현재 시가총액 순으로 정렬했습니다. 시총은 Yahoo info(해외 달러·국내 원화, "
-                   "성공 행 최대 6시간 캐시), 등락률은 카드의 가격 기준일 종가 전일 대비입니다. "
+                   "성공 행 24시간 캐시·실패 시 네이버 금융/해외주식 재무로 보완), "
+                   "등락률은 카드의 가격 기준일 종가 전일 대비입니다. "
                    "스냅샷 밖 종목이 순위에 새로 들어왔으면 반영되지 않습니다.")
         st.markdown("##### 🇺🇸 해외 (미국 상장)")
         render_mcap_cards(brief.get("mcap_us"), "미국")
