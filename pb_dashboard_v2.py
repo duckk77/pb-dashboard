@@ -4611,13 +4611,20 @@ def daily_info_coverage(info_by: dict, names) -> dict:
     def _has(row, key):
         v = (row or {}).get(key)
         return isinstance(v, (int, float)) and not np.isnan(v)
+    # 성공은 최종 실패(daily_info_retry_names)와 같은 기준(info_row_usable:
+    # Fwd PER·ROE 중 하나라도 실수치)으로 센다. 행만 있고 둘 다 빈
+    # 종목(시총만 있는 행 등)을 성공으로 세면 성공+실패가 전체를
+    # 넘어 화면 수치가 서로 어긋난다(2026-12-28 라이브 성공 60/61·
+    # 최종 실패 3종목). 네이버 보완·만료 캐시도 성공 행 안에서만 센다.
+    usable = [r for r in rows
+              if _has(r, "forwardPE") or _has(r, "returnOnEquity")]
     return {"total": len(names),
-            "ok": sum(1 for r in rows if r),
+            "ok": len(usable),
             "fwd_per": sum(1 for r in rows if _has(r, "forwardPE")),
             "roe": sum(1 for r in rows if _has(r, "returnOnEquity")),
-            "naver": sum(1 for r in rows
-                         if r and "네이버" in str(r.get("데이터 출처", ""))),
-            "stale": sum(1 for r in rows if r and r.get("info_stale"))}
+            "naver": sum(1 for r in usable
+                         if "네이버" in str(r.get("데이터 출처", ""))),
+            "stale": sum(1 for r in usable if r.get("info_stale"))}
 
 def info_row_usable(row) -> bool:
     """info 행이 추천 표에 쓸 만한지: Fwd PER·ROE 중 하나라도 실수치.
@@ -4713,6 +4720,13 @@ def naver_worldstock_row(name, finance, basic=None):
     per_cols = rows.get("PER") or {}
     dates = sorted(per_cols.keys())
     if not dates:
+        # PER 열이 통째로 빈 종목(SPCX·ANT: 적자라 PER 자체가 없음)은
+        # 다른 행의 연도 열을 기준일로 쓰고, basic 시총만이라도
+        # 돌려준다. 예전엔 여기서 None이라 시총 카드가 조회 실패로
+        # 굳었다(2026-12-28 라이브 SPCX·ANT, 네이버 basic에는
+        # marketValueFullRaw 2.1조$가 실재).
+        dates = sorted({d for cols in rows.values() for d in (cols or {})})
+    if not dates:
         return None
     def _val(title, date):
         v = ((rows.get(title) or {}).get(date) or {}).get("value")
@@ -4721,13 +4735,17 @@ def naver_worldstock_row(name, finance, basic=None):
         except (TypeError, ValueError):
             return np.nan
     date = dates[-1]
-    per, pbr = _val("PER", date), _val("PBR", date)
-    if not (isinstance(per, float) and 0.5 < per < 500):
-        per = np.nan
-    roe = (pbr / per * 100) if (isinstance(pbr, float)
-                                and isinstance(per, float)
-                                and not np.isnan(pbr) and not np.isnan(per)
-                                and per > 0) else np.nan
+    per_raw, pbr = _val("PER", date), _val("PBR", date)
+    per = per_raw if (isinstance(per_raw, float)
+                      and 0.5 < per_raw < 500) else np.nan
+    # ROE는 PER이 sanity 범위(500배)를 넘어 표시에서 제외돼도 원본
+    # PER로 계산한다(PANW 추정 PER 1,042배·PBR 14.85 -> ROE 1.4%).
+    # 예전엔 둘 다 비어 최종 실패로 떨어졌다.
+    roe = (pbr / per_raw * 100) if (isinstance(pbr, float)
+                                    and isinstance(per_raw, float)
+                                    and not np.isnan(pbr)
+                                    and not np.isnan(per_raw)
+                                    and per_raw > 0) else np.nan
     if isinstance(roe, float) and not (-200 < roe < 500):
         roe = np.nan
     mcap = np.nan
@@ -4872,6 +4890,11 @@ def _fetch_daily_info_once(name):
 # v8-prefetch-slim-fred-cache: 프리페치 기간 축소 + FRED 6시간 캐시
 # v10-picks-display-overlap: 추천 표 결측 "—" 표시, 버킷 백테스트
 #   조회를 오늘 점수 계산과 병렬로 겹치고 구간 시간 분리 표시
+# v21-info-count-mcap-caption: info 성공 카운트를 최종 실패와 같은
+#   기준(Fwd PER·ROE 중 하나 실수치)으로 통일(성공+실패=전체),
+#   PER 열이 빈 해외 종목(SPCX·ANT)도 네이버 basic 시총만으로 행
+#   생성, PER sanity 제외 시에도 ROE는 원본 PER로 계산(PANW),
+#   벤치마크 캡션에 휴장일 수익률 0% 명시, info 재시도 쉼 11->7초.
 # v19-naver-reuters-codes: 네이버 해외주식 로이터 코드 후보 확장
 #   (.K·클래스주 소문자·자동완성 폴백, BRK-B/ABBV/ANET/SONY 실패
 #   수정), 시총 결측 시에도 네이버 보완(SPCX·ANT 카드), 출처 캡션·
@@ -4907,7 +4930,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v20-pit-universe-benchmark-fix"
+BACKTEST_CACHE_VERSION = "v21-info-count-mcap-caption"
 # 주식 전략 백테스트 기간(년). 연금 ETF는 상장 기간이 짧은 ETF가 많아
 # 3년을 유지한다(사용자 지시는 추천 전략 백테스트 10년 연장).
 STRATEGY_BACKTEST_YEARS = 10
@@ -5418,10 +5441,11 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             out["info_recovered"] = 0
             # 재시도는 최대 2라운드: 야후가 순간적으로 막힌 경우 짧은
             # 쉼으로는 복구가 안 돼(2026-12-23 재시도 33종목 중 0 복구)
-            # 2라운드는 더 길게 쉬고 다시 시도한다. 실패는 캐시에
+            # 2라운드는 더 길게 쉬고 다시 시도한다(쉼 합계 11초->7초,
+            # 구조적 결측 종목 때문에 데일리가 그만큼 늦어지는 것 완화). 실패는 캐시에
             # 굳히지 않으므로(_fetch_daily_info) 다음 브리핑에서도
             # 다시 조회된다.
-            for _pause_sec in (3, 8):
+            for _pause_sec in (2, 5):
                 if not _retry:
                     break
                 time.sleep(_pause_sec)
@@ -8374,7 +8398,8 @@ with tab_picks:
             })
         st.dataframe(pd.DataFrame(_cmp_rows), width="stretch", hide_index=True)
         st.caption("벤치마크는 S&P500 50% + KOSPI 50%를 일별 수익률로 "
-                   "가중해 복리 누적한 값입니다(매일 50/50 재조정, 가격지수라 "
+                   "가중해 복리 누적한 값입니다(매일 50/50 재조정, 한쪽 시장 휴장일은 "
+                   "그 지수 수익률 0%로 처리, 가격지수라 "
                    "배당 미반영, 환율 미반영이라 각국 통화 수익률 평균). "
                    "거래비용·세금·슬리피지 미반영입니다. "
                    + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
