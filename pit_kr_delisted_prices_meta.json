@@ -1,0 +1,948 @@
+{
+ "generated_at_kst": "2026-12-28T13:18:36.393476+09:00",
+ "source": "KRX 정보데이터시스템(data.krx.co.kr) 개별종목 시세추이 MDCSTAT01701 (bld=dbms/MDC/STAT/standard/MDCSTAT01701, isuCd=ISIN, adjStkPrc=2, adjStkPrc_check=Y), 2015-01-01부터 종목별 마지막 행(상장폐지 직전 거래일)까지 730일 단위 분할 조회",
+ "price_basis": "원주가(미조정). 실측 근거: adjStkPrc=1/2 모두 삼성전자 2018-04-27 종가 2,650,000원 -> 액면분할 후 2018-05-04 51,900원으로 분할 미조정. 따라서 분할·유상증자·감자 등 자본변동이 있었던 종목은 그 시점에 가격 불연속이 있을 수 있음(종목별 naver_adjusted_comparison 및 max_abs_daily_move_pct 참조). 배당 조정 없음. 합병 대가(신주 교환비율) 미반영: 마지막 종가는 합병 전 시장가격이며, 백테스트에서 합병으로 소멸한 포지션의 최종 수익은 별도 처리 필요.",
+ "halt_rows": "거래정지 구간 행 포함: 종가는 정지 전 종가로 고정, 시가/고가/저가=0, 거래량=0 (KRX 원본 그대로). 백테스트에서 수익률 계산 시 종가만 쓰면 0% 구간으로 처리됨.",
+ "universe_method": "pit_universe_kr.json 합집합 199종목 전수 야후 차트 API(query1.finance.yahoo.com/v8/finance/chart, 2015-2026 월봉, .KS/.KQ 양쪽) 확인: 11종목만 양쪽 모두 404/0행. 나머지 188종목은 최소 한쪽에서 가격 존재.",
+ "cross_check": "네이버 api.stock.naver.com/chart/domestic/item/{code}/day (수정주가) 와 행수·기간·종가 대조. FinanceDataReader KRX-DELISTING은 상장폐지종목 시세 MDCSTAT23902를 쓰며, 우리은행 표본으로 01701과 대조(아래 fdr_krx_delisting_sample). FDR 자체는 PyPI 설치 불가 환경이라 소스(github FinanceData/FinanceDataReader) 확인 후 동일 엔드포인트 직접 호출로 갈음.",
+ "columns": [
+  "code",
+  "date",
+  "open",
+  "high",
+  "low",
+  "close",
+  "volume"
+ ],
+ "stocks": {
+  "000030": {
+   "name": "우리은행",
+   "isin": "KR7000030007",
+   "market": "KOSPI",
+   "pit_years": [
+    "2015",
+    "2016",
+    "2017",
+    "2018"
+   ],
+   "rows": 1008,
+   "start": "2015-01-02",
+   "end": "2019-02-12",
+   "last_close": 14800,
+   "last_traded_date": "2019-01-08",
+   "last_traded_close": 14800,
+   "zero_volume_rows": 22,
+   "trailing_halt_rows": 22,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 14.04,
+     "from": "2015-04-13",
+     "to": "2015-04-14",
+     "prev_close": 9470,
+     "close": 10800
+    },
+    {
+     "pct": 5.88,
+     "from": "2018-06-19",
+     "to": "2018-06-20",
+     "prev_close": 16150,
+     "close": 17100
+    },
+    {
+     "pct": 5.77,
+     "from": "2015-04-22",
+     "to": "2015-04-23",
+     "prev_close": 10400,
+     "close": 11000
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 1008,
+    "naver_start": "20150102",
+    "naver_end": "20190212",
+    "common_dates": 1008,
+    "close_exact_match_dates": 1008,
+    "naver_to_krx_close_ratio_min": 1.0,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 1.0,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20190212",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 1008
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2019-02-13",
+    "reason": "지주회사(최대주주등)의 완전자회사화 등",
+    "name_at_delisting": "우리은행",
+    "listing_date": "2014-11-19",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "000060": {
+   "name": "메리츠화재",
+   "isin": "KR7000060004",
+   "market": "KOSPI",
+   "pit_years": [
+    "2021",
+    "2022"
+   ],
+   "rows": 2003,
+   "start": "2015-01-02",
+   "end": "2023-02-20",
+   "last_close": 51600,
+   "last_traded_date": "2023-01-27",
+   "last_traded_close": 51600,
+   "zero_volume_rows": 16,
+   "trailing_halt_rows": 16,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 29.97,
+     "from": "2022-11-21",
+     "to": "2022-11-22",
+     "prev_close": 35700,
+     "close": 46400
+    },
+    {
+     "pct": 20.86,
+     "from": "2020-03-18",
+     "to": "2020-03-19",
+     "prev_close": 11600,
+     "close": 9180
+    },
+    {
+     "pct": 16.78,
+     "from": "2021-05-14",
+     "to": "2021-05-17",
+     "prev_close": 21150,
+     "close": 17600
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 2003,
+    "naver_start": "20150102",
+    "naver_end": "20230220",
+    "common_dates": 2003,
+    "close_exact_match_dates": 2003,
+    "naver_to_krx_close_ratio_min": 1.0,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 1.0,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20230220",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 2003
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2023-02-21",
+    "reason": "지주회사(최대주주등)의 완전자회사화 등",
+    "name_at_delisting": "메리츠화재",
+    "listing_date": "1956-07-02",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "003410": {
+   "name": "쌍용C&E",
+   "isin": "KR7003410008",
+   "market": "KOSPI",
+   "pit_years": [
+    "2018",
+    "2019",
+    "2020",
+    "2021"
+   ],
+   "rows": 2341,
+   "start": "2015-01-02",
+   "end": "2024-07-08",
+   "last_close": 7000,
+   "last_traded_date": "2024-06-20",
+   "last_traded_close": 7000,
+   "zero_volume_rows": 31,
+   "trailing_halt_rows": 12,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 78.69,
+     "from": "2018-07-10",
+     "to": "2018-07-11",
+     "prev_close": 26750,
+     "close": 5700
+    },
+    {
+     "pct": 29.97,
+     "from": "2018-05-25",
+     "to": "2018-05-28",
+     "prev_close": 29700,
+     "close": 38600
+    },
+    {
+     "pct": 27.01,
+     "from": "2017-12-14",
+     "to": "2017-12-15",
+     "prev_close": 15550,
+     "close": 19750
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 2341,
+    "naver_start": "20150102",
+    "naver_end": "20240708",
+    "common_dates": 2341,
+    "close_exact_match_dates": 884,
+    "naver_to_krx_close_ratio_min": 0.216689,
+    "naver_to_krx_close_ratio_max": 1.095596,
+    "naver_to_krx_close_ratio_first": 0.216691,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20160524",
+      "naver_close_over_krx_close_median": 0.216724,
+      "rows": 343
+     },
+     {
+      "from": "20160525",
+      "to": "20180710",
+      "naver_close_over_krx_close_median": 0.2191,
+      "rows": 522
+     },
+     {
+      "from": "20180711",
+      "to": "20201203",
+      "naver_close_over_krx_close_median": 1.095495,
+      "rows": 592
+     },
+     {
+      "from": "20201204",
+      "to": "20240708",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 884
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2024-07-09",
+    "reason": "지주회사(최대주주등)의 완전자회사화 등",
+    "name_at_delisting": "쌍용C&E",
+    "listing_date": "1975-05-03",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "008560": {
+   "name": "메리츠증권",
+   "isin": "KR7008560005",
+   "market": "KOSPI",
+   "pit_years": [
+    "2018",
+    "2019",
+    "2021",
+    "2022"
+   ],
+   "rows": 2047,
+   "start": "2015-01-02",
+   "end": "2023-04-24",
+   "last_close": 6100,
+   "last_traded_date": "2023-03-31",
+   "last_traded_close": 6100,
+   "zero_volume_rows": 16,
+   "trailing_halt_rows": 16,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 29.87,
+     "from": "2022-11-21",
+     "to": "2022-11-22",
+     "prev_close": 4520,
+     "close": 5870
+    },
+    {
+     "pct": 22.0,
+     "from": "2020-03-18",
+     "to": "2020-03-19",
+     "prev_close": 2705,
+     "close": 2110
+    },
+    {
+     "pct": 15.17,
+     "from": "2020-03-19",
+     "to": "2020-03-20",
+     "prev_close": 2110,
+     "close": 2430
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 2047,
+    "naver_start": "20150102",
+    "naver_end": "20230424",
+    "common_dates": 2047,
+    "close_exact_match_dates": 1914,
+    "naver_to_krx_close_ratio_min": 0.914805,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 0.914904,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20150715",
+      "naver_close_over_krx_close_median": 0.914922,
+      "rows": 133
+     },
+     {
+      "from": "20150716",
+      "to": "20230424",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 1914
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2023-04-25",
+    "reason": "지주회사(최대주주등)의 완전자회사화 등",
+    "name_at_delisting": "메리츠증권",
+    "listing_date": "1992-01-15",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "010620": {
+   "name": "HD현대미포",
+   "isin": "KR7010620003",
+   "market": "KOSPI",
+   "pit_years": [
+    "2022",
+    "2024"
+   ],
+   "rows": 2689,
+   "start": "2015-01-02",
+   "end": "2025-12-12",
+   "last_close": 223000,
+   "last_traded_date": "2025-11-26",
+   "last_traded_close": 223000,
+   "zero_volume_rows": 12,
+   "trailing_halt_rows": 12,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 49.42,
+     "from": "2018-12-03",
+     "to": "2018-12-04",
+     "prev_close": 112500,
+     "close": 56900
+    },
+    {
+     "pct": 18.16,
+     "from": "2020-03-18",
+     "to": "2020-03-19",
+     "prev_close": 25050,
+     "close": 20500
+    },
+    {
+     "pct": 16.18,
+     "from": "2017-12-26",
+     "to": "2017-12-27",
+     "prev_close": 92700,
+     "close": 77700
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 2689,
+    "naver_start": "20150102",
+    "naver_end": "20251212",
+    "common_dates": 2689,
+    "close_exact_match_dates": 1726,
+    "naver_to_krx_close_ratio_min": 0.501324,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 0.501329,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20181203",
+      "naver_close_over_krx_close_median": 0.501333,
+      "rows": 963
+     },
+     {
+      "from": "20181204",
+      "to": "20251212",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 1726
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2025-12-15",
+    "reason": "해산 사유 발생",
+    "name_at_delisting": "HD현대미포",
+    "listing_date": "1983-12-20",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "016170": {
+   "name": "로엔",
+   "isin": "KR7016170003",
+   "market": "KOSDAQ",
+   "pit_years": [
+    "2017"
+   ],
+   "rows": 913,
+   "start": "2015-01-02",
+   "end": "2018-09-17",
+   "last_close": 99900,
+   "last_traded_date": "2018-08-29",
+   "last_traded_close": 99900,
+   "zero_volume_rows": 13,
+   "trailing_halt_rows": 13,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 12.55,
+     "from": "2017-10-19",
+     "to": "2017-10-20",
+     "prev_close": 97200,
+     "close": 109400
+    },
+    {
+     "pct": 10.6,
+     "from": "2015-08-25",
+     "to": "2015-08-26",
+     "prev_close": 84000,
+     "close": 92900
+    },
+    {
+     "pct": 10.34,
+     "from": "2015-06-17",
+     "to": "2015-06-18",
+     "prev_close": 71600,
+     "close": 79000
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 913,
+    "naver_start": "20150102",
+    "naver_end": "20180917",
+    "common_dates": 913,
+    "close_exact_match_dates": 913,
+    "naver_to_krx_close_ratio_min": 1.0,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 1.0,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20180917",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 913
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2018-09-18",
+    "reason": "피흡수합병",
+    "name_at_delisting": "카카오M",
+    "listing_date": "2001-01-11",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "036490": {
+   "name": "SK머티리얼즈",
+   "isin": "KR7036490001",
+   "market": "KOSDAQ",
+   "pit_years": [
+    "2020"
+   ],
+   "rows": 1719,
+   "start": "2015-01-02",
+   "end": "2021-12-24",
+   "last_close": 402900,
+   "last_traded_date": "2021-11-26",
+   "last_traded_close": 402900,
+   "zero_volume_rows": 20,
+   "trailing_halt_rows": 20,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 16.41,
+     "from": "2015-11-19",
+     "to": "2015-11-20",
+     "prev_close": 89600,
+     "close": 104300
+    },
+    {
+     "pct": 13.28,
+     "from": "2020-03-18",
+     "to": "2020-03-19",
+     "prev_close": 134800,
+     "close": 116900
+    },
+    {
+     "pct": 12.34,
+     "from": "2015-07-31",
+     "to": "2015-08-03",
+     "prev_close": 132900,
+     "close": 116500
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 1719,
+    "naver_start": "20150102",
+    "naver_end": "20211224",
+    "common_dates": 1719,
+    "close_exact_match_dates": 1719,
+    "naver_to_krx_close_ratio_min": 1.0,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 1.0,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20211224",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 1719
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2021-12-27",
+    "reason": "피흡수합병",
+    "name_at_delisting": "SK머티리얼즈",
+    "listing_date": "1999-12-14",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "037620": {
+   "name": "미래에셋증권(구)",
+   "isin": "KR7037620002",
+   "market": "KOSPI",
+   "pit_years": [
+    "2015",
+    "2016"
+   ],
+   "rows": 508,
+   "start": "2015-01-02",
+   "end": "2017-01-19",
+   "last_close": 20500,
+   "last_traded_date": "2016-12-20",
+   "last_traded_close": 20500,
+   "zero_volume_rows": 21,
+   "trailing_halt_rows": 21,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 24.72,
+     "from": "2015-11-06",
+     "to": "2015-11-09",
+     "prev_close": 27100,
+     "close": 20400
+    },
+    {
+     "pct": 17.56,
+     "from": "2015-09-09",
+     "to": "2015-09-10",
+     "prev_close": 39000,
+     "close": 32150
+    },
+    {
+     "pct": 14.15,
+     "from": "2015-09-23",
+     "to": "2015-09-24",
+     "prev_close": 31450,
+     "close": 27000
+    }
+   ],
+   "gaps_over_10_calendar_days": [],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 508,
+    "naver_start": "20150102",
+    "naver_end": "20170119",
+    "common_dates": 508,
+    "close_exact_match_dates": 297,
+    "naver_to_krx_close_ratio_min": 0.664159,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 0.664186,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20150923",
+      "naver_close_over_krx_close_median": 0.66418,
+      "rows": 182
+     },
+     {
+      "from": "20150924",
+      "to": "20151106",
+      "naver_close_over_krx_close_median": 0.769369,
+      "rows": 29
+     },
+     {
+      "from": "20151109",
+      "to": "20170119",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 297
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2017-01-20",
+    "reason": "해산 사유 발생",
+    "name_at_delisting": "미래에셋증권",
+    "listing_date": "2006-02-15",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "079440": {
+   "name": "오렌지라이프",
+   "isin": "KR7079440004",
+   "market": "KOSPI",
+   "pit_years": [
+    "2017",
+    "2019"
+   ],
+   "rows": 676,
+   "start": "2017-05-11",
+   "end": "2020-02-13",
+   "last_close": 27500,
+   "last_traded_date": "2020-01-21",
+   "last_traded_close": 27500,
+   "zero_volume_rows": 15,
+   "trailing_halt_rows": 15,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 12.41,
+     "from": "2018-08-13",
+     "to": "2018-08-14",
+     "prev_close": 41500,
+     "close": 36350
+    },
+    {
+     "pct": 12.21,
+     "from": "2018-04-10",
+     "to": "2018-04-11",
+     "prev_close": 43800,
+     "close": 38450
+    },
+    {
+     "pct": 11.41,
+     "from": "2017-12-18",
+     "to": "2017-12-19",
+     "prev_close": 49100,
+     "close": 54700
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 676,
+    "naver_start": "20170511",
+    "naver_end": "20200213",
+    "common_dates": 676,
+    "close_exact_match_dates": 676,
+    "naver_to_krx_close_ratio_min": 1.0,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 1.0,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20170511",
+      "to": "20200213",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 676
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2020-02-14",
+    "reason": "지주회사(최대주주등)의 완전자회사화 등",
+    "name_at_delisting": "오렌지라이프",
+    "listing_date": "2017-05-11",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "091990": {
+   "name": "셀트리온헬스케어",
+   "isin": "KR7091990002",
+   "market": "KOSDAQ",
+   "pit_years": [
+    "2017",
+    "2018",
+    "2019",
+    "2020",
+    "2021",
+    "2022",
+    "2023"
+   ],
+   "rows": 1587,
+   "start": "2017-07-28",
+   "end": "2024-01-11",
+   "last_close": 75900,
+   "last_traded_date": "2023-12-15",
+   "last_traded_close": 75900,
+   "zero_volume_rows": 16,
+   "trailing_halt_rows": 16,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 30.0,
+     "from": "2020-03-30",
+     "to": "2020-03-31",
+     "prev_close": 69000,
+     "close": 89700
+    },
+    {
+     "pct": 17.98,
+     "from": "2018-01-10",
+     "to": "2018-01-11",
+     "prev_close": 109000,
+     "close": 128600
+    },
+    {
+     "pct": 16.71,
+     "from": "2020-12-07",
+     "to": "2020-12-08",
+     "prev_close": 171800,
+     "close": 143100
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 1587,
+    "naver_start": "20170728",
+    "naver_end": "20240111",
+    "common_dates": 1587,
+    "close_exact_match_dates": 255,
+    "naver_to_krx_close_ratio_min": 0.849172,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 0.849205,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20170728",
+      "to": "20171226",
+      "naver_close_over_krx_close_median": 0.849205,
+      "rows": 100
+     },
+     {
+      "from": "20171227",
+      "to": "20181226",
+      "naver_close_over_krx_close_median": 0.865636,
+      "rows": 244
+     },
+     {
+      "from": "20181227",
+      "to": "20191226",
+      "naver_close_over_krx_close_median": 0.882225,
+      "rows": 246
+     },
+     {
+      "from": "20191227",
+      "to": "20201228",
+      "naver_close_over_krx_close_median": 0.92585,
+      "rows": 248
+     },
+     {
+      "from": "20201229",
+      "to": "20211228",
+      "naver_close_over_krx_close_median": 0.944085,
+      "rows": 248
+     },
+     {
+      "from": "20211229",
+      "to": "20221227",
+      "naver_close_over_krx_close_median": 0.962575,
+      "rows": 246
+     },
+     {
+      "from": "20221228",
+      "to": "20240111",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 255
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2024-01-12",
+    "reason": "피흡수합병",
+    "name_at_delisting": "셀트리온헬스케어",
+    "listing_date": "2017-07-28",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  },
+  "130960": {
+   "name": "CJ E&M",
+   "isin": "KR7130960008",
+   "market": "KOSDAQ",
+   "pit_years": [
+    "2015",
+    "2016",
+    "2017"
+   ],
+   "rows": 870,
+   "start": "2015-01-02",
+   "end": "2018-07-17",
+   "last_close": 98900,
+   "last_traded_date": "2018-06-27",
+   "last_traded_close": 98900,
+   "zero_volume_rows": 14,
+   "trailing_halt_rows": 14,
+   "max_abs_daily_move_pct": [
+    {
+     "pct": 12.09,
+     "from": "2015-05-08",
+     "to": "2015-05-11",
+     "prev_close": 57900,
+     "close": 64900
+    },
+    {
+     "pct": 11.06,
+     "from": "2015-03-12",
+     "to": "2015-03-13",
+     "prev_close": 44300,
+     "close": 49200
+    },
+    {
+     "pct": 10.8,
+     "from": "2017-01-18",
+     "to": "2017-01-19",
+     "prev_close": 78700,
+     "close": 87200
+    }
+   ],
+   "gaps_over_10_calendar_days": [
+    [
+     "2017-09-29",
+     "2017-10-10",
+     11
+    ]
+   ],
+   "naver_adjusted_comparison": {
+    "naver_rows_2015_2026": 870,
+    "naver_start": "20150102",
+    "naver_end": "20180717",
+    "common_dates": 870,
+    "close_exact_match_dates": 870,
+    "naver_to_krx_close_ratio_min": 1.0,
+    "naver_to_krx_close_ratio_max": 1.0,
+    "naver_to_krx_close_ratio_first": 1.0,
+    "naver_to_krx_close_ratio_last": 1.0,
+    "ratio_segments_median": [
+     {
+      "from": "20150102",
+      "to": "20180717",
+      "naver_close_over_krx_close_median": 1.0,
+      "rows": 870
+     }
+    ],
+    "note": "비율이 1이 아닌 구간은 네이버 수정주가가 분할·유상증자·주식배당 등 자본변동을 반영해 KRX 원주가와 다른 구간. 비율이 바뀌는 날짜가 자본변동 반영 시점이며, KRX 원주가 수익률은 그 날짜에 불연속이 생김."
+   },
+   "krx_delisting": {
+    "delisting_date": "2018-07-18",
+    "reason": "피흡수합병",
+    "name_at_delisting": "CJ E&M",
+    "listing_date": "2010-10-15",
+    "source": "KRX 상장폐지종목 현황 MDCSTAT23801",
+    "last_price_row_is_trading_day_before_delisting": true
+   },
+   "isin_matches_krx_delisted_finder": true
+  }
+ },
+ "total_rows": 16361,
+ "fdr_krx_delisting_sample": {
+  "endpoint": "MDCSTAT23902",
+  "code": "000030",
+  "period": "2018-01-01~2019-02-28",
+  "rows": 271,
+  "common_dates_with_01701": 271,
+  "close_and_volume_exact_matches": 271
+ },
+ "backtest_warning": "원주가 파일이므로 쌍용C&E(2018-07-11 액면분할 등, 원주가 -78.7%), HD현대미포(2018-12-04 인적분할, -49.4%), 구 미래에셋증권(2015-11-09 등 유상증자), 메리츠증권(2015-07-16), 셀트리온헬스케어(연말 주식배당 등 매년 비율 변화) 구간은 수익률 계산 전 조정 필요. 종목별 ratio_segments_median 참조. 나머지 6종목(우리은행·메리츠화재·로엔·SK머티리얼즈·오렌지라이프·CJ E&M)은 전 구간 네이버 수정주가와 종가 완전 일치.",
+ "post_adjustment_2026_12_28": "KRX 원주가에 네이버 수정주가 비율 구간(ratio_segments_median)을 곱해 자본변동(분할·인적분할·유상증자·주식배당) 조정. 거래정지 행 시/고/저=0은 종가로 채움. 배당·합병 대가 미반영."
+}

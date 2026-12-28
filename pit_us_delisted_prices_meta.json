@@ -1,0 +1,169 @@
+{
+ "built": "2026-12-28",
+ "universe_source": "~/workspace/goals/pb/hidden_files/pit_universe_us.json 합집합 164종목 중 현재 상장되지 않아 Yahoo chart API 404인 종목 확정: AGN/CELG/RAI/TWX/DWDP/CHL/PTR/SNP/LFC 9종목 + FOXA(현재 FOXA는 Fox Corporation으로 Yahoo 조회되나 2019-04 이후만, 2018년 스냅샷의 Twenty-First Century Fox와 다른 회사). CEO(CNOOC)는 합집합 멤버가 아니어서 제외(2018년 감사 순위 103위권).",
+ "file": "pit_us_delisted_prices.csv.gz",
+ "columns": [
+  "ticker",
+  "date",
+  "open",
+  "high",
+  "low",
+  "close",
+  "volume"
+ ],
+ "total_rows": 12899,
+ "file_size_bytes": 193873,
+ "source": {
+  "name": "Sina Finance US stock daily K-line (US_MinKService.getDailyK)",
+  "endpoint": "https://stock.finance.sina.com.cn/usstock/api/jsonp.php/var%20t1=/US_MinKService.getDailyK?symbol={TICKER}",
+  "adjustment": "미조정(raw) OHLCV — 분할·배당 조정 없음. 증거: AAPL 2020-08-28 종가 499.23(4:1 분할 전 가격 그대로), RAI 2015-08-31 83.75→2015-09-01 40.83(2:1 분할 미조정), DWDP 2019-04-02 Dow 분할 급락 미조정. Yahoo 조정종가와 섞어 쓸 때 배당·분할 처리 차이에 주의",
+  "cleaning": "2015-01-01 이후, 종가>0·거래량>0 행만 수록(상장폐지 후 Sina가 덧붙인 0가격/거래량0 행 제거: AGN/TWX/RAI). DWDP는 2017-09-01부터, FOX 프록시는 2019-03-12까지 절단(본문 참조)"
+ },
+ "sources_tried_failed": "Stooq(타임아웃/연결종료), Nasdaq API(타임아웃), StockAnalysis 가격 API(폐지 종목 빈 응답 — pit_universe_us.json notes 기록; FOXA는 Fox Corp 시리즈만), Eastmoney(연결종료 반복), Macrotrends(403), MarketWatch 다운로드(401), EODHD/FMP(키 필요), Naver 해외(409). Tencent qfq(전복권 조정)는 교차검증용으로만 사용",
+ "validation": {
+  "tencent_crosscheck": "Tencent usfqkline qfq 마지막 거래일 종가가 Sina와 전 종목 일치: AGN 193.02, CELG 108.24, RAI 65.40, TWX 98.77, CHL 27.51, PTR 46.85, SNP 45.66, LFC 7.05 (거래량은 소폭 차이)",
+  "known_prices": "DWDP 2017-12-29 종가 71.22, 2018-12-31 종가 53.48 — pit_universe_us.json notes의 Digrin 실가격과 정확히 일치",
+  "gaps": "전 종목 4일 초과 날짜 간격 없음(주말·휴일 제외 결측 없음), 중복 날짜 없음, OHLC 정합성(low≤open/close≤high) 전 행 통과",
+  "consideration": "종목별 event 필드에 인수 대가 대조 기록"
+ },
+ "limitations": [
+  "미조정 가격이라 배당수익이 수익률에 포함되지 않고, 분할(RAI 2015)·분할배분(DWDP 2019 Dow, FOX/FOXA Fox Corp 배분) 시점에 인위적 급락이 있음 — 백테스트에서 총수익/청산 처리 규칙 별도 필요",
+  "인수 대가의 현금·주식교환·CVR은 가격 시리즈에 반영되지 않음. 마지막 종가 이후 보유분 청산은 종목별 event의 대가 조건으로 별도 처리해야 함",
+  "FOXA Class A 자체 시리즈 미확보 — FOX Class B 프록시로 대체 수록(티커 FOX). 대시보드에서 FOXA 멤버에 연결하려면 매핑 필요",
+  "DWDP는 2017-09-01 이전 가격 없음(법인 자체가 없었음). 전략 룩백이 그 이전을 요구하면 전신 DD 접합 등 별도 결정 필요",
+  "ADR(CHL/PTR/SNP/LFC) 상장폐지 후 홍콩 상장분으로의 전환 가치는 미반영"
+ ],
+ "tickers": {
+  "AGN": {
+   "rows": 1346,
+   "start": "2015-01-02",
+   "end": "2020-05-08",
+   "first_close": 259.13,
+   "last_close": 193.02,
+   "gaps_over_4d": [],
+   "entity": "Allergan plc (2015-06-15 이전 Actavis, 동일 법인·주식 연속)",
+   "event": "2020-05-08 AbbVie 인수 완료, NYSE 거래 종료",
+   "consideration_check": "주당 현금 $120.30 + AbbVie 0.8660주. 마지막 종가 193.02 vs 2020-05-07 ABBV 종가 84.22 기준 대가 193.23 정합",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "CELG": {
+   "rows": 1231,
+   "start": "2015-01-02",
+   "end": "2019-11-20",
+   "first_close": 113.52,
+   "last_close": 108.24,
+   "gaps_over_4d": [],
+   "entity": "Celgene Corporation",
+   "event": "2019-11-20 Bristol-Myers Squibb 인수 완료, 거래 종료",
+   "consideration_check": "주당 현금 $50 + BMY 1.00주 + CVR 1개(조건부 $9). 마지막 종가 108.24",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "RAI": {
+   "rows": 644,
+   "start": "2015-01-02",
+   "end": "2017-07-24",
+   "first_close": 63.82,
+   "last_close": 65.4,
+   "gaps_over_4d": [],
+   "entity": "Reynolds American Inc.",
+   "event": "2017-07-25 BAT 인수 완료(2017-07-25 개장 전 거래정지), 마지막 거래 2017-07-24",
+   "consideration_check": "주당 현금 $29.44 + BAT ADS 0.5260주. 2017-07-24 BAT ADS 종가 69.25 기준 대가 65.87 vs 마지막 종가 65.40 정합. 2015-09-01 2:1 분할이 조정 없이 반영됨(83.75→40.83)",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "TWX": {
+   "rows": 869,
+   "start": "2015-01-02",
+   "end": "2018-06-14",
+   "first_close": 84.93,
+   "last_close": 98.77,
+   "gaps_over_4d": [],
+   "entity": "Time Warner Inc.",
+   "event": "2018-06-14 장 마감 후 AT&T 인수 완료",
+   "consideration_check": "주당 현금 $53.75 + AT&T 1.437주. 2018-06-14 AT&T 종가 32.52 기준 대가 100.48 vs 마지막 종가 98.77(차익거래 스프레드 범위)",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "DWDP": {
+   "rows": 438,
+   "start": "2017-09-01",
+   "end": "2019-05-31",
+   "first_close": 67.18,
+   "last_close": 30.52,
+   "gaps_over_4d": [],
+   "entity": "DowDuPont Inc.",
+   "event": "2017-09-01 첫 거래(Dow+DuPont 합병). 2019-04-01 Dow 분할, 2019-06-01 Corteva 분할·DuPont(DD)으로 개명, 마지막 DWDP 거래 2019-05-31",
+   "consideration_check": "현금 인수 아님. 2019-04-02 종가 급락(54.42→36.49)은 Dow 분할 배분(3주당 DOW 1주) 미조정 반영. Corteva 배분(3주당 CTVA 1주)은 시리즈 종료 후라 가격에 없음. 2017-09-01 이전 Sina 행은 전신 DuPont(DD) 접합이라 제외",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "CHL": {
+   "rows": 1516,
+   "start": "2015-01-02",
+   "end": "2021-01-08",
+   "first_close": 58.49,
+   "last_close": 27.51,
+   "gaps_over_4d": [],
+   "entity": "China Mobile Limited ADR",
+   "event": "2021-01-11 NYSE 거래정지·상장폐지 절차(행정명령), 마지막 거래 2021-01-08",
+   "consideration_check": "인수 대가 없음(홍콩 상장분 존속). 마지막 종가 27.51",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "PTR": {
+   "rows": 1935,
+   "start": "2015-01-02",
+   "end": "2022-09-08",
+   "first_close": 110.4,
+   "last_close": 46.85,
+   "gaps_over_4d": [],
+   "entity": "PetroChina Company Limited ADR",
+   "event": "2022-09-08 NYSE 마지막 거래(자진 상장폐지)",
+   "consideration_check": "인수 대가 없음(홍콩·상하이 상장 존속). 마지막 종가 46.85",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "SNP": {
+   "rows": 1935,
+   "start": "2015-01-02",
+   "end": "2022-09-08",
+   "first_close": 80.21,
+   "last_close": 45.66,
+   "gaps_over_4d": [],
+   "entity": "China Petroleum & Chemical (Sinopec) ADR",
+   "event": "2022-09-08 NYSE 마지막 거래(자진 상장폐지)",
+   "consideration_check": "인수 대가 없음. 마지막 종가 45.66",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "LFC": {
+   "rows": 1931,
+   "start": "2015-01-02",
+   "end": "2022-09-01",
+   "first_close": 19.94,
+   "last_close": 7.05,
+   "gaps_over_4d": [],
+   "entity": "China Life Insurance Company Limited ADR",
+   "event": "2022-09-01 NYSE 마지막 거래(자진 상장폐지)",
+   "consideration_check": "인수 대가 없음. 마지막 종가 7.05",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  },
+  "FOX": {
+   "rows": 1054,
+   "start": "2015-01-02",
+   "end": "2019-03-12",
+   "first_close": 36.52,
+   "last_close": 50.68,
+   "gaps_over_4d": [],
+   "entity": "Twenty-First Century Fox, Inc. Class B — FOXA(Class A) 유니버스 멤버의 프록시",
+   "event": "2019-03-19 Fox Corporation 분할 배분, 2019-03-20 Disney 인수 완료. 본 시리즈는 2019-03-12까지만 수록",
+   "consideration_check": "Class A(FOXA) 자체의 2015~2019 일별 시리즈는 무료 원천에서 확보 실패(Sina/Eastmoney/Tencent/StockAnalysis 모두 Fox Corporation 시리즈로 대체됨). Class B는 동일 회사·동일 경제적 권리(의결권만 차이)로 수익률 프록시로 사용 가능하나 티커를 FOX로 truthful하게 표기함. 2019-03-13 이후 Sina FOX 행은 Fox Corp when-issued 접합이라 제외. Disney 대가(현금/주식 선택·안분)와 Fox Corp 배분(3주당 1주)은 가격에 미반영",
+   "source": "Sina Finance US_MinKService.getDailyK",
+   "adjustment": "raw unadjusted (no split/dividend adjustment)"
+  }
+ },
+ "post_adjustment_2026_12_28": "RAI 2015-09-01 2:1 분할 조정: 2015-09-01 이전 OHLC /2, 거래량 x2 (167행). 그 외 종목은 미조정 원주가(배당 미반영)."
+}

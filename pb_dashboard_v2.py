@@ -519,6 +519,117 @@ def universe_basis_caption() -> str:
             "겹치는 GS는 국내 종목을 GS(국내)로 구분합니다. "
             "스냅샷이라 시총 순위가 바뀌면 갱신이 필요합니다.")
 
+# ============================================================
+# 연도별 시점(point-in-time) 백테스트 모집단 (2026-12-28 구축)
+# 각 연도 백테스트 모집단은 직전 연말 시총 상위 국내 100 +
+# 해외(미국 상장, ADR 포함) 100이다. 현재 유니버스를 과거에
+# 적용하던 생존 편향을 줄이기 위한 것으로, 연중 상장·폐지·
+# 순위 변동은 다음 연말까지 반영되지 않는다.
+# 국내 원천: KRX 정보데이터시스템 전종목 시세(MDCSTAT01501)
+#   각 연도 마지막 거래일, 코스피+코스닥 보통주(우선주·스팩 제외,
+#   리츠·인프라 포함) 시총 상위 100. 연합뉴스·뉴시스 연말 표와 대조.
+# 해외 원천: StockAnalysis.com 종목별 연말 시총(ADR·복수클래스
+#   총액 포함), 보완 CompaniesMarketCap·SEC EDGAR 주식수×종가.
+#   후보 풀 기반이라 경계 종목 누락 가능성을 배제할 수 없다.
+# 상장폐지·피인수 종목 가격은 야후에 없어 별도 파일로 보존한다:
+#   pit_kr_delisted_prices.csv (KRX 원본, 네이버 수정주가 비율로
+#   자본변동 조정), pit_us_delisted_prices.csv (Sina Finance,
+#   미조정 원주가에서 RAI 2:1 분할만 조정, 구 FOXA는 FOX 프록시).
+#   합병 대가(현금·주식교환·CVR)는 마지막 종가 이후 반영되지 않는다.
+PIT_SNAPSHOT_META = {  # 연말: (기준일, 국내 100위 시총(원), 해외 100위 시총(달러))
+    2015: ("2015-12-30", 2249871120000, 60163300000),
+    2016: ("2016-12-29", 2017120381000, 64882600000),
+    2017: ("2017-12-28", 2772640000000, 81711400000),
+    2018: ("2018-12-28", 2588427562500, 70351500000),
+    2019: ("2019-12-30", 2308300000000, 85280000000),
+    2020: ("2020-12-30", 3030762873600, 99529900000),
+    2021: ("2021-12-30", 3510912481850, 119452500000),
+    2022: ("2022-12-29", 2908710127170, 102982500000),
+    2023: ("2023-12-28", 3430867798800, 112065700000),
+    2024: ("2024-12-30", 3416629785000, 122002600000),
+    2025: ("2025-12-30", 5231135781400, 146505800000),
+}
+PIT_KR_MEMBERS = {  # 연말: [(종목코드, 당시 종목명, 당시 시장)] 시총 내림차순
+    2015: [("005930","삼성전자","KOSPI"), ("005380","현대차","KOSPI"), ("015760","한국전력","KOSPI"), ("028260","삼성물산","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("012330","현대모비스","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("032830","삼성생명","KOSPI"), ("051910","LG화학","KOSPI"), ("035420","NAVER","KOSPI"), ("000270","기아차","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("055550","신한지주","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("034730","SK","KOSPI"), ("051900","LG생활건강","KOSPI"), ("000810","삼성화재","KOSPI"), ("005490","POSCO","KOSPI"), ("033780","KT&G","KOSPI"), ("105560","KB금융","KOSPI"), ("003550","LG","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("002790","아모레G","KOSPI"), ("068270","셀트리온","KOSDAQ"), ("010950","S-Oil","KOSPI"), ("010130","고려아연","KOSPI"), ("066570","LG전자","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("035250","강원랜드","KOSPI"), ("006400","삼성SDI","KOSPI"), ("047810","한국항공우주","KOSPI"), ("128940","한미약품","KOSPI"), ("008930","한미사이언스","KOSPI"), ("030200","KT","KOSPI"), ("023530","롯데쇼핑","KOSPI"), ("001040","CJ","KOSPI"), ("086280","현대글로비스","KOSPI"), ("086790","하나금융지주","KOSPI"), ("001800","오리온","KOSPI"), ("035720","카카오","KOSDAQ"), ("024110","기업은행","KOSPI"), ("009540","현대중공업","KOSPI"), ("004020","현대제철","KOSPI"), ("021240","코웨이","KOSPI"), ("088350","한화생명","KOSPI"), ("000030","우리은행","KOSPI"), ("161390","한국타이어","KOSPI"), ("018880","한온시스템","KOSPI"), ("009240","한샘","KOSPI"), ("139480","이마트","KOSPI"), ("005830","동부화재","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("078930","GS","KOSPI"), ("009150","삼성전기","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("032640","LG유플러스","KOSPI"), ("002380","KCC","KOSPI"), ("009830","한화케미칼","KOSPI"), ("000120","CJ대한통운","KOSPI"), ("027410","BGF리테일","KOSPI"), ("007310","오뚜기","KOSPI"), ("007070","GS리테일","KOSPI"), ("004800","효성","KOSPI"), ("051600","한전KPS","KOSPI"), ("012750","에스원","KOSPI"), ("029780","삼성카드","KOSPI"), ("036460","한국가스공사","KOSPI"), ("004990","롯데제과","KOSPI"), ("001450","현대해상","KOSPI"), ("016360","삼성증권","KOSPI"), ("000720","현대건설","KOSPI"), ("130960","CJ E&M","KOSDAQ"), ("026960","동서","KOSDAQ"), ("006800","대우증권","KOSPI"), ("011210","현대위아","KOSPI"), ("000100","유한양행","KOSPI"), ("008770","호텔신라","KOSPI"), ("069960","현대백화점","KOSPI"), ("000880","한화","KOSPI"), ("012630","현대산업","KOSPI"), ("086900","메디톡스","KOSDAQ"), ("005940","NH투자증권","KOSPI"), ("071050","한국금융지주","KOSPI"), ("005300","롯데칠성","KOSPI"), ("004370","농심","KOSPI"), ("079160","CJ CGV","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("084990","바이로메드","KOSDAQ"), ("010140","삼성중공업","KOSPI"), ("037620","미래에셋증권","KOSPI"), ("005440","현대그린푸드","KOSPI"), ("005610","삼립식품","KOSPI"), ("030000","제일기획","KOSPI"), ("000210","대림산업","KOSPI"), ("011070","LG이노텍","KOSPI"), ("047040","대우건설","KOSPI"), ("079550","LIG넥스원","KOSPI"), ("004170","신세계","KOSPI"), ("192400","쿠쿠전자","KOSPI")],
+    2016: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("005380","현대차","KOSPI"), ("015760","한국전력","KOSPI"), ("012330","현대모비스","KOSPI"), ("035420","NAVER","KOSPI"), ("028260","삼성물산","KOSPI"), ("032830","삼성생명","KOSPI"), ("005490","POSCO","KOSPI"), ("055550","신한지주","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("105560","KB금융","KOSPI"), ("051910","LG화학","KOSPI"), ("034730","SK","KOSPI"), ("000270","기아차","KOSPI"), ("033780","KT&G","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("051900","LG생활건강","KOSPI"), ("000810","삼성화재","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("068270","셀트리온","KOSDAQ"), ("034220","LG디스플레이","KOSPI"), ("009540","현대중공업","KOSPI"), ("002790","아모레G","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("003550","LG","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("010950","S-Oil","KOSPI"), ("086790","하나금융지주","KOSPI"), ("010130","고려아연","KOSPI"), ("000030","우리은행","KOSPI"), ("066570","LG전자","KOSPI"), ("030200","KT","KOSPI"), ("035250","강원랜드","KOSPI"), ("004020","현대제철","KOSPI"), ("006400","삼성SDI","KOSPI"), ("161390","한국타이어","KOSPI"), ("024110","기업은행","KOSPI"), ("023530","롯데쇼핑","KOSPI"), ("021240","코웨이","KOSPI"), ("047810","한국항공우주","KOSPI"), ("086280","현대글로비스","KOSPI"), ("088350","한화생명","KOSPI"), ("018880","한온시스템","KOSPI"), ("001040","CJ","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("035720","카카오","KOSDAQ"), ("004800","효성","KOSPI"), ("139480","이마트","KOSPI"), ("078930","GS","KOSPI"), ("032640","LG유플러스","KOSPI"), ("000720","현대건설","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("009240","한샘","KOSPI"), ("029780","삼성카드","KOSPI"), ("036460","한국가스공사","KOSPI"), ("005830","동부화재","KOSPI"), ("000120","CJ대한통운","KOSPI"), ("009830","한화케미칼","KOSPI"), ("027410","BGF리테일","KOSPI"), ("001800","오리온","KOSPI"), ("002380","KCC","KOSPI"), ("009150","삼성전기","KOSPI"), ("007070","GS리테일","KOSPI"), ("010140","삼성중공업","KOSPI"), ("241560","두산밥캣","KOSPI"), ("008930","한미사이언스","KOSPI"), ("012630","현대산업","KOSPI"), ("012750","에스원","KOSPI"), ("128940","한미약품","KOSPI"), ("047050","포스코대우","KOSPI"), ("000210","대림산업","KOSPI"), ("034020","두산중공업","KOSPI"), ("138930","BNK금융지주","KOSPI"), ("001450","현대해상","KOSPI"), ("026960","동서","KOSPI"), ("130960","CJ E&M","KOSDAQ"), ("005940","NH투자증권","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("000880","한화","KOSPI"), ("069960","현대백화점","KOSPI"), ("004990","롯데제과","KOSPI"), ("011780","금호석유","KOSPI"), ("051600","한전KPS","KOSPI"), ("016360","삼성증권","KOSPI"), ("006800","미래에셋대우","KOSPI"), ("037620","미래에셋증권","KOSPI"), ("071050","한국금융지주","KOSPI"), ("012450","한화테크윈","KOSPI"), ("007310","오뚜기","KOSPI"), ("000150","두산","KOSPI"), ("000100","유한양행","KOSPI"), ("204320","만도","KOSPI"), ("028670","팬오션","KOSPI"), ("047040","대우건설","KOSPI"), ("011070","LG이노텍","KOSPI"), ("004370","농심","KOSPI"), ("028050","삼성엔지니어링","KOSPI"), ("086900","메디톡스","KOSDAQ")],
+    2017: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("005380","현대차","KOSPI"), ("005490","POSCO","KOSPI"), ("035420","NAVER","KOSPI"), ("051910","LG화학","KOSPI"), ("068270","셀트리온","KOSDAQ"), ("105560","KB금융","KOSPI"), ("012330","현대모비스","KOSPI"), ("032830","삼성생명","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("015760","한국전력","KOSPI"), ("028260","삼성물산","KOSPI"), ("055550","신한지주","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("034730","SK","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("051900","LG생활건강","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("066570","LG전자","KOSPI"), ("251270","넷마블게임즈","KOSPI"), ("033780","KT&G","KOSPI"), ("003550","LG","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("091990","셀트리온헬스케어","KOSDAQ"), ("086790","하나금융지주","KOSPI"), ("006400","삼성SDI","KOSPI"), ("000270","기아차","KOSPI"), ("010950","S-Oil","KOSPI"), ("000810","삼성화재","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("002790","아모레G","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("000030","우리은행","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("035720","카카오","KOSPI"), ("010130","고려아연","KOSPI"), ("024110","기업은행","KOSPI"), ("030200","KT","KOSPI"), ("004020","현대제철","KOSPI"), ("139480","이마트","KOSPI"), ("009150","삼성전기","KOSPI"), ("035250","강원랜드","KOSPI"), ("018880","한온시스템","KOSPI"), ("021240","코웨이","KOSPI"), ("008930","한미사이언스","KOSPI"), ("161390","한국타이어","KOSPI"), ("128940","한미약품","KOSPI"), ("215600","신라젠","KOSDAQ"), ("267250","현대로보틱스","KOSPI"), ("006800","미래에셋대우","KOSPI"), ("032640","LG유플러스","KOSPI"), ("088350","한화생명","KOSPI"), ("078930","GS","KOSPI"), ("009540","현대중공업","KOSPI"), ("023530","롯데쇼핑","KOSPI"), ("001040","CJ","KOSPI"), ("009830","한화케미칼","KOSPI"), ("086280","현대글로비스","KOSPI"), ("005830","DB손해보험","KOSPI"), ("004800","효성","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("004990","롯데지주","KOSPI"), ("047810","한국항공우주","KOSPI"), ("029780","삼성카드","KOSPI"), ("079440","아이엔지생명","KOSPI"), ("009240","한샘","KOSPI"), ("001450","현대해상","KOSPI"), ("271560","오리온","KOSPI"), ("012750","에스원","KOSPI"), ("000720","현대건설","KOSPI"), ("002380","KCC","KOSPI"), ("036460","한국가스공사","KOSPI"), ("005940","NH투자증권","KOSPI"), ("071050","한국금융지주","KOSPI"), ("130960","CJ E&M","KOSDAQ"), ("282330","BGF리테일","KOSPI"), ("241560","두산밥캣","KOSPI"), ("011070","LG이노텍","KOSPI"), ("008770","호텔신라","KOSPI"), ("016360","삼성증권","KOSPI"), ("010060","OCI","KOSPI"), ("003490","대한항공","KOSPI"), ("000120","CJ대한통운","KOSPI"), ("950160","티슈진(Reg.S)","KOSDAQ"), ("000880","한화","KOSPI"), ("007070","GS리테일","KOSPI"), ("138930","BNK금융지주","KOSPI"), ("011780","금호석유","KOSPI"), ("263750","펄어비스","KOSDAQ"), ("004170","신세계","KOSPI"), ("012630","현대산업","KOSPI"), ("026960","동서","KOSPI"), ("204320","만도","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("000210","대림산업","KOSPI"), ("010140","삼성중공업","KOSPI"), ("016170","로엔","KOSDAQ"), ("028670","팬오션","KOSPI"), ("007310","오뚜기","KOSPI")],
+    2018: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("068270","셀트리온","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("005380","현대차","KOSPI"), ("051910","LG화학","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("015760","한국전력","KOSPI"), ("005490","POSCO","KOSPI"), ("035420","NAVER","KOSPI"), ("028260","삼성물산","KOSPI"), ("105560","KB금융","KOSPI"), ("055550","신한지주","KOSPI"), ("012330","현대모비스","KOSPI"), ("034730","SK","KOSPI"), ("051900","LG생활건강","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("032830","삼성생명","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("006400","삼성SDI","KOSPI"), ("033780","KT&G","KOSPI"), ("000270","기아차","KOSPI"), ("000810","삼성화재","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("003550","LG","KOSPI"), ("010950","S-Oil","KOSPI"), ("086790","하나금융지주","KOSPI"), ("091990","셀트리온헬스케어","KOSDAQ"), ("000030","우리은행","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("066570","LG전자","KOSPI"), ("251270","넷마블","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("009540","현대중공업","KOSPI"), ("035720","카카오","KOSPI"), ("010130","고려아연","KOSPI"), ("024110","기업은행","KOSPI"), ("030200","KT","KOSPI"), ("009150","삼성전기","KOSPI"), ("032640","LG유플러스","KOSPI"), ("035250","강원랜드","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("004990","롯데지주","KOSPI"), ("000720","현대건설","KOSPI"), ("004020","현대제철","KOSPI"), ("002790","아모레G","KOSPI"), ("023530","롯데쇼핑","KOSPI"), ("018880","한온시스템","KOSPI"), ("267250","현대중공업지주","KOSPI"), ("021240","코웨이","KOSPI"), ("128940","한미약품","KOSPI"), ("215600","신라젠","KOSDAQ"), ("139480","이마트","KOSPI"), ("008930","한미사이언스","KOSPI"), ("005830","DB손해보험","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("161390","한국타이어","KOSPI"), ("086280","현대글로비스","KOSPI"), ("078930","GS","KOSPI"), ("271560","오리온","KOSPI"), ("010140","삼성중공업","KOSPI"), ("036460","한국가스공사","KOSPI"), ("035760","CJ ENM","KOSDAQ"), ("006800","미래에셋대우","KOSPI"), ("084990","바이로메드","KOSDAQ"), ("029780","삼성카드","KOSPI"), ("012750","에스원","KOSPI"), ("000120","CJ대한통운","KOSPI"), ("003670","포스코켐텍","KOSDAQ"), ("005940","NH투자증권","KOSPI"), ("001450","현대해상","KOSPI"), ("088350","한화생명","KOSPI"), ("042660","대우조선해양","KOSPI"), ("000210","대림산업","KOSPI"), ("001040","CJ","KOSPI"), ("282330","BGF리테일","KOSPI"), ("006360","GS건설","KOSPI"), ("028050","삼성엔지니어링","KOSPI"), ("071050","한국금융지주","KOSPI"), ("009830","한화케미칼","KOSPI"), ("081660","휠라코리아","KOSPI"), ("086900","메디톡스","KOSDAQ"), ("002380","KCC","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("003410","쌍용양회","KOSPI"), ("241560","두산밥캣","KOSPI"), ("003490","대한항공","KOSPI"), ("028300","에이치엘비","KOSDAQ"), ("007070","GS리테일","KOSPI"), ("047810","한국항공우주","KOSPI"), ("008770","호텔신라","KOSPI"), ("017800","현대엘리베이","KOSPI"), ("016360","삼성증권","KOSPI"), ("263750","펄어비스","KOSDAQ"), ("011780","금호석유","KOSPI"), ("950160","코오롱티슈진","KOSDAQ"), ("007310","오뚜기","KOSPI"), ("008560","메리츠종금증권","KOSPI"), ("253450","스튜디오드래곤","KOSDAQ"), ("030000","제일기획","KOSPI")],
+    2019: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("035420","NAVER","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("005380","현대차","KOSPI"), ("012330","현대모비스","KOSPI"), ("068270","셀트리온","KOSPI"), ("051910","LG화학","KOSPI"), ("005490","POSCO","KOSPI"), ("028260","삼성물산","KOSPI"), ("055550","신한지주","KOSPI"), ("105560","KB금융","KOSPI"), ("051900","LG생활건강","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("034730","SK","KOSPI"), ("000270","기아차","KOSPI"), ("015760","한국전력","KOSPI"), ("006400","삼성SDI","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("032830","삼성생명","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("035720","카카오","KOSPI"), ("033780","KT&G","KOSPI"), ("003550","LG","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("066570","LG전자","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("000810","삼성화재","KOSPI"), ("086790","하나금융지주","KOSPI"), ("010950","S-Oil","KOSPI"), ("009150","삼성전기","KOSPI"), ("009540","한국조선해양","KOSPI"), ("316140","우리금융지주","KOSPI"), ("010130","고려아연","KOSPI"), ("251270","넷마블","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("091990","셀트리온헬스케어","KOSDAQ"), ("030200","KT","KOSPI"), ("021240","웅진코웨이","KOSPI"), ("002790","아모레G","KOSPI"), ("024110","기업은행","KOSPI"), ("035250","강원랜드","KOSPI"), ("032640","LG유플러스","KOSPI"), ("018880","한온시스템","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("267250","현대중공업지주","KOSPI"), ("086280","현대글로비스","KOSPI"), ("006800","미래에셋대우","KOSPI"), ("028300","에이치엘비","KOSDAQ"), ("078930","GS","KOSPI"), ("000720","현대건설","KOSPI"), ("010140","삼성중공업","KOSPI"), ("029780","삼성카드","KOSPI"), ("004020","현대제철","KOSPI"), ("271560","오리온","KOSPI"), ("161390","한국타이어앤테크놀로지","KOSPI"), ("004990","롯데지주","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("071050","한국금융지주","KOSPI"), ("023530","롯데쇼핑","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("028050","삼성엔지니어링","KOSPI"), ("005830","DB손해보험","KOSPI"), ("005940","NH투자증권","KOSPI"), ("008770","호텔신라","KOSPI"), ("012750","에스원","KOSPI"), ("139480","이마트","KOSPI"), ("000120","CJ대한통운","KOSPI"), ("035760","CJ ENM","KOSDAQ"), ("036460","한국가스공사","KOSPI"), ("016360","삼성증권","KOSPI"), ("241560","두산밥캣","KOSPI"), ("128940","한미약품","KOSPI"), ("047810","한국항공우주","KOSPI"), ("011070","LG이노텍","KOSPI"), ("081660","휠라코리아","KOSPI"), ("000210","대림산업","KOSPI"), ("009830","한화케미칼","KOSPI"), ("007070","GS리테일","KOSPI"), ("000100","유한양행","KOSPI"), ("003670","포스코케미칼","KOSPI"), ("042660","대우조선해양","KOSPI"), ("282330","BGF리테일","KOSPI"), ("003410","쌍용양회","KOSPI"), ("004170","신세계","KOSPI"), ("001040","CJ","KOSPI"), ("030000","제일기획","KOSPI"), ("003490","대한항공","KOSPI"), ("138930","BNK금융지주","KOSPI"), ("006360","GS건설","KOSPI"), ("008930","한미사이언스","KOSPI"), ("002380","KCC","KOSPI"), ("028670","팬오션","KOSPI"), ("263750","펄어비스","KOSDAQ"), ("001450","현대해상","KOSPI"), ("012510","더존비즈온","KOSPI"), ("180640","한진칼","KOSPI"), ("011780","금호석유","KOSPI"), ("008560","메리츠종금증권","KOSPI"), ("079440","오렌지라이프","KOSPI")],
+    2020: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("051910","LG화학","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("068270","셀트리온","KOSPI"), ("035420","NAVER","KOSPI"), ("006400","삼성SDI","KOSPI"), ("005380","현대차","KOSPI"), ("035720","카카오","KOSPI"), ("028260","삼성물산","KOSPI"), ("051900","LG생활건강","KOSPI"), ("000270","기아차","KOSPI"), ("091990","셀트리온헬스케어","KOSDAQ"), ("012330","현대모비스","KOSPI"), ("005490","POSCO","KOSPI"), ("066570","LG전자","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("105560","KB금융","KOSPI"), ("015760","한국전력","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("034730","SK","KOSPI"), ("055550","신한지주","KOSPI"), ("032830","삼성생명","KOSPI"), ("003550","LG","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("009150","삼성전기","KOSPI"), ("326030","SK바이오팜","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("033780","KT&G","KOSPI"), ("251270","넷마블","KOSPI"), ("086790","하나금융지주","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("000810","삼성화재","KOSPI"), ("018880","한온시스템","KOSPI"), ("068760","셀트리온제약","KOSDAQ"), ("010950","S-Oil","KOSPI"), ("009540","한국조선해양","KOSPI"), ("009830","한화솔루션","KOSPI"), ("010130","고려아연","KOSPI"), ("316140","우리금융지주","KOSPI"), ("086280","현대글로비스","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("019170","신풍제약","KOSPI"), ("024110","기업은행","KOSPI"), ("003670","포스코케미칼","KOSPI"), ("030200","KT","KOSPI"), ("006800","미래에셋대우","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("352820","빅히트","KOSPI"), ("021240","코웨이","KOSPI"), ("004020","현대제철","KOSPI"), ("032640","LG유플러스","KOSPI"), ("096530","씨젠","KOSDAQ"), ("034020","두산중공업","KOSPI"), ("196170","알테오젠","KOSDAQ"), ("035250","강원랜드","KOSPI"), ("008930","한미사이언스","KOSPI"), ("000100","유한양행","KOSPI"), ("271560","오리온","KOSPI"), ("028300","에이치엘비","KOSDAQ"), ("161390","한국타이어앤테크놀로지","KOSPI"), ("006280","녹십자","KOSPI"), ("003490","대한항공","KOSPI"), ("285130","SK케미칼","KOSPI"), ("011200","HMM","KOSPI"), ("002790","아모레G","KOSPI"), ("267250","현대중공업지주","KOSPI"), ("010140","삼성중공업","KOSPI"), ("011780","금호석유","KOSPI"), ("071050","한국금융지주","KOSPI"), ("128940","한미약품","KOSPI"), ("011070","LG이노텍","KOSPI"), ("139480","이마트","KOSPI"), ("180640","한진칼","KOSPI"), ("000720","현대건설","KOSPI"), ("000120","CJ대한통운","KOSPI"), ("036490","SK머티리얼즈","KOSDAQ"), ("029780","삼성카드","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("004990","롯데지주","KOSPI"), ("016360","삼성증권","KOSPI"), ("247540","에코프로비엠","KOSDAQ"), ("011790","SKC","KOSPI"), ("336260","두산퓨얼셀","KOSPI"), ("078930","GS","KOSPI"), ("293490","카카오게임즈","KOSDAQ"), ("263750","펄어비스","KOSDAQ"), ("026960","동서","KOSPI"), ("003410","쌍용양회","KOSPI"), ("008770","호텔신라","KOSPI"), ("012750","에스원","KOSPI"), ("032500","케이엠더블유","KOSDAQ"), ("005940","NH투자증권","KOSPI"), ("012510","더존비즈온","KOSPI"), ("005830","DB손해보험","KOSPI"), ("095700","제넥신","KOSDAQ"), ("112610","씨에스윈드","KOSPI"), ("035760","CJ ENM","KOSDAQ"), ("006360","GS건설","KOSPI")],
+    2021: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("035420","NAVER","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("035720","카카오","KOSPI"), ("006400","삼성SDI","KOSPI"), ("005380","현대차","KOSPI"), ("051910","LG화학","KOSPI"), ("000270","기아","KOSPI"), ("323410","카카오뱅크","KOSPI"), ("068270","셀트리온","KOSPI"), ("012330","현대모비스","KOSPI"), ("005490","POSCO","KOSPI"), ("377300","카카오페이","KOSPI"), ("105560","KB금융","KOSPI"), ("066570","LG전자","KOSPI"), ("259960","크래프톤","KOSPI"), ("028260","삼성물산","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("055550","신한지주","KOSPI"), ("034730","SK","KOSPI"), ("302440","SK바이오사이언스","KOSPI"), ("051900","LG생활건강","KOSPI"), ("009150","삼성전기","KOSPI"), ("352820","하이브","KOSPI"), ("015760","한국전력","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("011200","HMM","KOSPI"), ("032830","삼성생명","KOSPI"), ("003550","LG","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("086790","하나금융지주","KOSPI"), ("091990","셀트리온헬스케어","KOSDAQ"), ("018260","삼성에스디에스","KOSPI"), ("361610","SK아이이테크놀로지","KOSPI"), ("003670","포스코케미칼","KOSPI"), ("247540","에코프로비엠","KOSDAQ"), ("033780","KT&G","KOSPI"), ("251270","넷마블","KOSPI"), ("034020","두산중공업","KOSPI"), ("003490","대한항공","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("010950","S-Oil","KOSPI"), ("010130","고려아연","KOSPI"), ("000810","삼성화재","KOSPI"), ("402340","SK스퀘어","KOSPI"), ("316140","우리금융지주","KOSPI"), ("263750","펄어비스","KOSDAQ"), ("034220","LG디스플레이","KOSPI"), ("011070","LG이노텍","KOSPI"), ("329180","현대중공업","KOSPI"), ("030200","KT","KOSPI"), ("066970","엘앤에프","KOSDAQ"), ("024110","기업은행","KOSPI"), ("326030","SK바이오팜","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("383220","F&F","KOSPI"), ("018880","한온시스템","KOSPI"), ("293490","카카오게임즈","KOSDAQ"), ("009830","한화솔루션","KOSPI"), ("009540","한국조선해양","KOSPI"), ("011790","SKC","KOSPI"), ("086280","현대글로비스","KOSPI"), ("020150","일진머티리얼즈","KOSPI"), ("032640","LG유플러스","KOSPI"), ("112040","위메이드","KOSDAQ"), ("138040","메리츠금융지주","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("137310","에스디바이오센서","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("006800","미래에셋증권","KOSPI"), ("021240","코웨이","KOSPI"), ("004020","현대제철","KOSPI"), ("035250","강원랜드","KOSPI"), ("011780","금호석유","KOSPI"), ("010140","삼성중공업","KOSPI"), ("000720","현대건설","KOSPI"), ("161390","한국타이어앤테크놀로지","KOSPI"), ("068760","셀트리온제약","KOSDAQ"), ("071050","한국금융지주","KOSPI"), ("028050","삼성엔지니어링","KOSPI"), ("000100","유한양행","KOSPI"), ("267250","현대중공업지주","KOSPI"), ("139480","이마트","KOSPI"), ("180640","한진칼","KOSPI"), ("271560","오리온","KOSPI"), ("241560","두산밥캣","KOSPI"), ("000060","메리츠화재","KOSPI"), ("016360","삼성증권","KOSPI"), ("003410","쌍용C&E","KOSPI"), ("005830","DB손해보험","KOSPI"), ("307950","현대오토에버","KOSPI"), ("005940","NH투자증권","KOSPI"), ("028300","에이치엘비","KOSDAQ"), ("002790","아모레G","KOSPI"), ("029780","삼성카드","KOSPI"), ("008930","한미사이언스","KOSPI"), ("078930","GS","KOSPI"), ("036460","한국가스공사","KOSPI"), ("008560","메리츠증권","KOSPI")],
+    2022: [("005930","삼성전자","KOSPI"), ("373220","LG에너지솔루션","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("051910","LG화학","KOSPI"), ("006400","삼성SDI","KOSPI"), ("005380","현대차","KOSPI"), ("035420","NAVER","KOSPI"), ("000270","기아","KOSPI"), ("035720","카카오","KOSPI"), ("005490","POSCO홀딩스","KOSPI"), ("068270","셀트리온","KOSPI"), ("028260","삼성물산","KOSPI"), ("105560","KB금융","KOSPI"), ("012330","현대모비스","KOSPI"), ("055550","신한지주","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("032830","삼성생명","KOSPI"), ("066570","LG전자","KOSPI"), ("034730","SK","KOSPI"), ("015760","한국전력","KOSPI"), ("003670","포스코케미칼","KOSPI"), ("033780","KT&G","KOSPI"), ("086790","하나금융지주","KOSPI"), ("003550","LG","KOSPI"), ("323410","카카오뱅크","KOSPI"), ("051900","LG생활건강","KOSPI"), ("010130","고려아연","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("329180","현대중공업","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("034020","두산에너빌리티","KOSPI"), ("009150","삼성전기","KOSPI"), ("011200","HMM","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("000810","삼성화재","KOSPI"), ("010950","S-Oil","KOSPI"), ("091990","셀트리온헬스케어","KOSDAQ"), ("247540","에코프로비엠","KOSDAQ"), ("030200","KT","KOSPI"), ("003490","대한항공","KOSPI"), ("316140","우리금융지주","KOSPI"), ("259960","크래프톤","KOSPI"), ("009830","한화솔루션","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("024110","기업은행","KOSPI"), ("377300","카카오페이","KOSPI"), ("352820","하이브","KOSPI"), ("066970","엘앤에프","KOSDAQ"), ("086280","현대글로비스","KOSPI"), ("011170","롯데케미칼","KOSPI"), ("011070","LG이노텍","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("326030","SK바이오팜","KOSPI"), ("302440","SK바이오사이언스","KOSPI"), ("383220","F&F","KOSPI"), ("000060","메리츠화재","KOSPI"), ("138040","메리츠금융지주","KOSPI"), ("251270","넷마블","KOSPI"), ("271560","오리온","KOSPI"), ("009540","한국조선해양","KOSPI"), ("035250","강원랜드","KOSPI"), ("047810","한국항공우주","KOSPI"), ("032640","LG유플러스","KOSPI"), ("402340","SK스퀘어","KOSPI"), ("005830","DB손해보험","KOSPI"), ("267250","HD현대","KOSPI"), ("010140","삼성중공업","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("028050","삼성엔지니어링","KOSPI"), ("018880","한온시스템","KOSPI"), ("000100","유한양행","KOSPI"), ("021240","코웨이","KOSPI"), ("004020","현대제철","KOSPI"), ("078930","GS","KOSPI"), ("000720","현대건설","KOSPI"), ("161390","한국타이어앤테크놀로지","KOSPI"), ("008560","메리츠증권","KOSPI"), ("361610","SK아이이테크놀로지","KOSPI"), ("006800","미래에셋증권","KOSPI"), ("012450","한화에어로스페이스","KOSPI"), ("011780","금호석유","KOSPI"), ("293490","카카오게임즈","KOSDAQ"), ("128940","한미약품","KOSPI"), ("282330","BGF리테일","KOSPI"), ("241560","두산밥캣","KOSPI"), ("029780","삼성카드","KOSPI"), ("010620","현대미포조선","KOSPI"), ("011790","SKC","KOSPI"), ("036460","한국가스공사","KOSPI"), ("028300","HLB","KOSDAQ"), ("008770","호텔신라","KOSPI"), ("004990","롯데지주","KOSPI"), ("137310","에스디바이오센서","KOSPI"), ("064350","현대로템","KOSPI"), ("028670","팬오션","KOSPI"), ("071050","한국금융지주","KOSPI"), ("007070","GS리테일","KOSPI"), ("005940","NH투자증권","KOSPI")],
+    2023: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("373220","LG에너지솔루션","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("005380","현대차","KOSPI"), ("005490","POSCO홀딩스","KOSPI"), ("000270","기아","KOSPI"), ("035420","NAVER","KOSPI"), ("051910","LG화학","KOSPI"), ("006400","삼성SDI","KOSPI"), ("068270","셀트리온","KOSPI"), ("247540","에코프로비엠","KOSDAQ"), ("003670","포스코퓨처엠","KOSPI"), ("035720","카카오","KOSPI"), ("028260","삼성물산","KOSPI"), ("012330","현대모비스","KOSPI"), ("105560","KB금융","KOSPI"), ("055550","신한지주","KOSPI"), ("086520","에코프로","KOSDAQ"), ("066570","LG전자","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("032830","삼성생명","KOSPI"), ("323410","카카오뱅크","KOSPI"), ("003550","LG","KOSPI"), ("011200","HMM","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("034730","SK","KOSPI"), ("450080","에코프로머티","KOSPI"), ("086790","하나금융지주","KOSPI"), ("091990","셀트리온헬스케어","KOSDAQ"), ("000810","삼성화재","KOSPI"), ("015760","한국전력","KOSPI"), ("138040","메리츠금융지주","KOSPI"), ("033780","KT&G","KOSPI"), ("329180","HD현대중공업","KOSPI"), ("009150","삼성전기","KOSPI"), ("022100","포스코DX","KOSDAQ"), ("047050","포스코인터내셔널","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("010130","고려아연","KOSPI"), ("034020","두산에너빌리티","KOSPI"), ("316140","우리금융지주","KOSPI"), ("352820","하이브","KOSPI"), ("024110","기업은행","KOSPI"), ("259960","크래프톤","KOSPI"), ("030200","KT","KOSPI"), ("003490","대한항공","KOSPI"), ("009540","HD한국조선해양","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("326030","SK바이오팜","KOSPI"), ("010950","S-Oil","KOSPI"), ("042660","한화오션","KOSPI"), ("454910","두산로보틱스","KOSPI"), ("066970","엘앤에프","KOSDAQ"), ("402340","SK스퀘어","KOSPI"), ("086280","현대글로비스","KOSPI"), ("010140","삼성중공업","KOSPI"), ("009830","한화솔루션","KOSPI"), ("377300","카카오페이","KOSPI"), ("028300","HLB","KOSDAQ"), ("011170","롯데케미칼","KOSPI"), ("001570","금양","KOSPI"), ("012450","한화에어로스페이스","KOSPI"), ("042700","한미반도체","KOSPI"), ("005830","DB손해보험","KOSPI"), ("307950","현대오토에버","KOSPI"), ("028050","삼성엔지니어링","KOSPI"), ("011070","LG이노텍","KOSPI"), ("361610","SK아이이테크놀로지","KOSPI"), ("161390","한국타이어앤테크놀로지","KOSPI"), ("051900","LG생활건강","KOSPI"), ("302440","SK바이오사이언스","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("000100","유한양행","KOSPI"), ("196170","알테오젠","KOSDAQ"), ("241560","두산밥캣","KOSPI"), ("267250","HD현대","KOSPI"), ("251270","넷마블","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("047810","한국항공우주","KOSPI"), ("004020","현대제철","KOSPI"), ("180640","한진칼","KOSPI"), ("005070","코스모신소재","KOSPI"), ("006800","미래에셋증권","KOSPI"), ("271560","오리온","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("032640","LG유플러스","KOSPI"), ("128940","한미약품","KOSPI"), ("021240","코웨이","KOSPI"), ("018880","한온시스템","KOSPI"), ("000720","현대건설","KOSPI"), ("078930","GS","KOSPI"), ("011780","금호석유","KOSPI"), ("029780","삼성카드","KOSPI"), ("068760","셀트리온제약","KOSDAQ"), ("403870","HPSP","KOSDAQ"), ("035900","JYP Ent.","KOSDAQ"), ("016360","삼성증권","KOSPI"), ("011790","SKC","KOSPI")],
+    2024: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("373220","LG에너지솔루션","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("005380","현대차","KOSPI"), ("068270","셀트리온","KOSPI"), ("000270","기아","KOSPI"), ("105560","KB금융","KOSPI"), ("035420","NAVER","KOSPI"), ("329180","HD현대중공업","KOSPI"), ("055550","신한지주","KOSPI"), ("012330","현대모비스","KOSPI"), ("005490","POSCO홀딩스","KOSPI"), ("010130","고려아연","KOSPI"), ("028260","삼성물산","KOSPI"), ("138040","메리츠금융지주","KOSPI"), ("032830","삼성생명","KOSPI"), ("051910","LG화학","KOSPI"), ("006400","삼성SDI","KOSPI"), ("000810","삼성화재","KOSPI"), ("035720","카카오","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("196170","알테오젠","KOSDAQ"), ("086790","하나금융지주","KOSPI"), ("009540","HD한국조선해양","KOSPI"), ("011200","HMM","KOSPI"), ("259960","크래프톤","KOSPI"), ("012450","한화에어로스페이스","KOSPI"), ("267260","HD현대일렉트릭","KOSPI"), ("066570","LG전자","KOSPI"), ("033780","KT&G","KOSPI"), ("015760","한국전력","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("042660","한화오션","KOSPI"), ("024110","기업은행","KOSPI"), ("316140","우리금융지주","KOSPI"), ("003550","LG","KOSPI"), ("034020","두산에너빌리티","KOSPI"), ("030200","KT","KOSPI"), ("003670","포스코퓨처엠","KOSPI"), ("247540","에코프로비엠","KOSDAQ"), ("402340","SK스퀘어","KOSPI"), ("323410","카카오뱅크","KOSPI"), ("010140","삼성중공업","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("028300","HLB","KOSDAQ"), ("000100","유한양행","KOSPI"), ("034730","SK","KOSPI"), ("009150","삼성전기","KOSPI"), ("086280","현대글로비스","KOSPI"), ("326030","SK바이오팜","KOSPI"), ("003490","대한항공","KOSPI"), ("352820","하이브","KOSPI"), ("042700","한미반도체","KOSPI"), ("086520","에코프로","KOSDAQ"), ("005830","DB손해보험","KOSPI"), ("443060","HD현대마린솔루션","KOSPI"), ("047050","포스코인터내셔널","KOSPI"), ("267250","HD현대","KOSPI"), ("010950","S-Oil","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("003230","삼양식품","KOSPI"), ("064350","현대로템","KOSPI"), ("010620","HD현대미포","KOSPI"), ("047810","한국항공우주","KOSPI"), ("088980","맥쿼리인프라","KOSPI"), ("180640","한진칼","KOSPI"), ("021240","코웨이","KOSPI"), ("079550","LIG넥스원","KOSPI"), ("010120","LS ELECTRIC","KOSPI"), ("051900","LG생활건강","KOSPI"), ("161390","한국타이어앤테크놀로지","KOSPI"), ("006800","미래에셋증권","KOSPI"), ("450080","에코프로머티","KOSPI"), ("029780","삼성카드","KOSPI"), ("005940","NH투자증권","KOSPI"), ("034220","LG디스플레이","KOSPI"), ("032640","LG유플러스","KOSPI"), ("251270","넷마블","KOSPI"), ("272210","한화시스템","KOSPI"), ("000150","두산","KOSPI"), ("241560","두산밥캣","KOSPI"), ("271560","오리온","KOSPI"), ("036570","엔씨소프트","KOSPI"), ("141080","리가켐바이오","KOSDAQ"), ("011790","SKC","KOSPI"), ("071050","한국금융지주","KOSPI"), ("302440","SK바이오사이언스","KOSPI"), ("016360","삼성증권","KOSPI"), ("097950","CJ제일제당","KOSPI"), ("011070","LG이노텍","KOSPI"), ("462870","시프트업","KOSPI"), ("298040","효성중공업","KOSPI"), ("078930","GS","KOSPI"), ("128940","한미약품","KOSPI"), ("145020","휴젤","KOSDAQ"), ("377300","카카오페이","KOSPI"), ("000250","삼천당제약","KOSDAQ"), ("307950","현대오토에버","KOSPI"), ("035250","강원랜드","KOSPI")],
+    2025: [("005930","삼성전자","KOSPI"), ("000660","SK하이닉스","KOSPI"), ("373220","LG에너지솔루션","KOSPI"), ("207940","삼성바이오로직스","KOSPI"), ("005380","현대차","KOSPI"), ("329180","HD현대중공업","KOSPI"), ("402340","SK스퀘어","KOSPI"), ("012450","한화에어로스페이스","KOSPI"), ("034020","두산에너빌리티","KOSPI"), ("105560","KB금융","KOSPI"), ("000270","기아","KOSPI"), ("068270","셀트리온","KOSPI"), ("028260","삼성물산","KOSPI"), ("035420","NAVER","KOSPI"), ("055550","신한지주","KOSPI"), ("042660","한화오션","KOSPI"), ("012330","현대모비스","KOSPI"), ("032830","삼성생명","KOSPI"), ("015760","한국전력","KOSPI"), ("009540","HD한국조선해양","KOSPI"), ("267260","HD현대일렉트릭","KOSPI"), ("035720","카카오","KOSPI"), ("086790","하나금융지주","KOSPI"), ("005490","POSCO홀딩스","KOSPI"), ("010130","고려아연","KOSPI"), ("196170","알테오젠","KOSDAQ"), ("051910","LG화학","KOSPI"), ("000810","삼성화재","KOSPI"), ("006400","삼성SDI","KOSPI"), ("010140","삼성중공업","KOSPI"), ("316140","우리금융지주","KOSPI"), ("064350","현대로템","KOSPI"), ("138040","메리츠금융지주","KOSPI"), ("011200","HMM","KOSPI"), ("009150","삼성전기","KOSPI"), ("034730","SK","KOSPI"), ("0126Z0","삼성에피스홀딩스","KOSPI"), ("096770","SK이노베이션","KOSPI"), ("033780","KT&G","KOSPI"), ("024110","기업은행","KOSPI"), ("003670","포스코퓨처엠","KOSPI"), ("298040","효성중공업","KOSPI"), ("066570","LG전자","KOSPI"), ("267250","HD현대","KOSPI"), ("247540","에코프로비엠","KOSDAQ"), ("352820","하이브","KOSPI"), ("010120","LS ELECTRIC","KOSPI"), ("086280","현대글로비스","KOSPI"), ("018260","삼성에스디에스","KOSPI"), ("030200","KT","KOSPI"), ("006800","미래에셋증권","KOSPI"), ("000150","두산","KOSPI"), ("003550","LG","KOSPI"), ("086520","에코프로","KOSDAQ"), ("042700","한미반도체","KOSPI"), ("259960","크래프톤","KOSPI"), ("017670","SK텔레콤","KOSPI"), ("047810","한국항공우주","KOSPI"), ("298380","에이비엘바이오","KOSDAQ"), ("323410","카카오뱅크","KOSPI"), ("272210","한화시스템","KOSPI"), ("326030","SK바이오팜","KOSPI"), ("010950","S-Oil","KOSPI"), ("005830","DB손해보험","KOSPI"), ("003230","삼양식품","KOSPI"), ("079550","LIG넥스원","KOSPI"), ("277810","레인보우로보틱스","KOSDAQ"), ("307950","현대오토에버","KOSPI"), ("071050","한국금융지주","KOSPI"), ("000100","유한양행","KOSPI"), ("007660","이수페타시스","KOSPI"), ("047050","포스코인터내셔널","KOSPI"), ("443060","HD현대마린솔루션","KOSPI"), ("278470","에이피알","KOSPI"), ("003490","대한항공","KOSPI"), ("180640","한진칼","KOSPI"), ("000720","현대건설","KOSPI"), ("039490","키움증권","KOSPI"), ("005940","NH투자증권","KOSPI"), ("161390","한국타이어앤테크놀로지","KOSPI"), ("090430","아모레퍼시픽","KOSPI"), ("016360","삼성증권","KOSPI"), ("028300","HLB","KOSDAQ"), ("377300","카카오페이","KOSPI"), ("950160","코오롱티슈진","KOSDAQ"), ("029780","삼성카드","KOSPI"), ("011070","LG이노텍","KOSPI"), ("141080","리가켐바이오","KOSDAQ"), ("006260","LS","KOSPI"), ("032640","LG유플러스","KOSPI"), ("021240","코웨이","KOSPI"), ("000880","한화","KOSPI"), ("064400","LG씨엔에스","KOSPI"), ("087010","펩트론","KOSDAQ"), ("034220","LG디스플레이","KOSPI"), ("128940","한미약품","KOSPI"), ("241560","두산밥캣","KOSPI"), ("000250","삼천당제약","KOSDAQ"), ("088980","맥쿼리인프라","KOSPI"), ("078930","GS","KOSPI")],
+}
+PIT_US_MEMBERS = {  # 연말: [(티커, 회사명)] 시총 내림차순, 티커는 현재 표기
+    2015: [('AAPL','Apple Inc.'), ('GOOGL','Alphabet Inc.'), ('MSFT','Microsoft Corporation'), ('XOM','ExxonMobil Holdings Corporation'), ('BRK-B','Berkshire Hathaway Inc.'), ('AMZN','Amazon.com, Inc.'), ('GE','GE Aerospace'), ('META','Meta Platforms, Inc.'), ('JNJ','Johnson & Johnson'), ('WFC','Wells Fargo & Company'), ('JPM','JPMorgan Chase & Co.'), ('CHL','China Mobile Limited'), ('PTR','PetroChina Company Limited'), ('PG','The Procter & Gamble Company'), ('T','AT&T Inc.'), ('NVS','Novartis AG'), ('BABA','Alibaba Group Holding Limited'), ('PFE','Pfizer Inc.'), ('WMT','Walmart Inc.'), ('TM','Toyota Motor Corporation'), ('BUD','Anheuser-Busch InBev SA/NV'), ('VZ','Verizon Communications Inc.'), ('V','Visa Inc.'), ('KO','The Coca-Cola Company'), ('BAC','Bank of America Corporation'), ('DIS','The Walt Disney Company'), ('CVX','Chevron Corporation'), ('HD','The Home Depot, Inc.'), ('INTC','Intel Corporation'), ('C','Citigroup Inc.'), ('ORCL','Oracle Corporation'), ('HSBC','HSBC Holdings plc'), ('NVO','Novo Nordisk A/S'), ('MRK','Merck & Co., Inc.'), ('GILD','Gilead Sciences, Inc.'), ('PEP','PepsiCo, Inc.'), ('SHEL','Shell plc'), ('CMCSA','Comcast Corporation'), ('CSCO','Cisco Systems, Inc.'), ('PM','Philip Morris International Inc.'), ('BTI','British American Tobacco p.l.c.'), ('IBM','International Business Machines Corporation'), ('AGN','Allergan plc'), ('AMGN','Amgen Inc.'), ('LFC','China Life Insurance Company Limited'), ('BMY','Bristol-Myers Squibb Company'), ('MO','Altria Group, Inc.'), ('SNY','Sanofi'), ('UNH','UnitedHealth Group Incorporated'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('MA','Mastercard Incorporated'), ('MCD',"McDonald's Corporation"), ('CVS','CVS Health Corporation'), ('MDT','Medtronic plc'), ('TTE','TotalEnergies SE'), ('NKE','NIKE, Inc.'), ('GSK','GSK plc'), ('BA','The Boeing Company'), ('ABBV','AbbVie Inc.'), ('BP','BP p.l.c.'), ('SAP','SAP SE'), ('CELG','Celgene Corporation'), ('LLY','Eli Lilly and Company'), ('MMM','3M Company'), ('SBUX','Starbucks Corporation'), ('SNP','China Petroleum & Chemical Corporation (Sinopec)'), ('KHC','The Kraft Heinz Company'), ('MUFG','Mitsubishi UFJ Financial Group, Inc.'), ('SLB','SLB N.V.'), ('ACN','Accenture plc'), ('AZN','AstraZeneca PLC'), ('UPS','United Parcel Service, Inc.'), ('VOD','Vodafone Group Public Limited Company'), ('RTX','RTX Corporation'), ('HON','Honeywell International Inc.'), ('LYG','Lloyds Banking Group plc'), ('RY','Royal Bank of Canada'), ('GS','The Goldman Sachs Group, Inc.'), ('AIG','American International Group, Inc.'), ('QCOM','QUALCOMM Incorporated'), ('DEO','Diageo plc'), ('USB','U.S. Bancorp'), ('TD','The Toronto-Dominion Bank'), ('MDLZ','Mondelez International, Inc.'), ('COST','Costco Wholesale Corporation'), ('ABEV','Ambev S.A.'), ('LOW',"Lowe's Companies, Inc."), ('UBS','UBS Group AG'), ('BHP','BHP Group Limited'), ('AXP','American Express Company'), ('BIIB','Biogen Inc.'), ('ABT','Abbott Laboratories'), ('UNP','Union Pacific Corporation'), ('LMT','Lockheed Martin Corporation'), ('BIDU','Baidu, Inc.'), ('DHR','Danaher Corporation'), ('BKNG','Booking Holdings Inc.'), ('RAI','Reynolds American Inc.'), ('MS','Morgan Stanley'), ('SPG','Simon Property Group, Inc.')],
+    2016: [('AAPL','Apple Inc.'), ('GOOGL','Alphabet Inc.'), ('MSFT','Microsoft Corporation'), ('BRK-B','Berkshire Hathaway Inc.'), ('XOM','ExxonMobil Holdings Corporation'), ('AMZN','Amazon.com, Inc.'), ('META','Meta Platforms, Inc.'), ('JNJ','Johnson & Johnson'), ('JPM','JPMorgan Chase & Co.'), ('GE','GE Aerospace'), ('WFC','Wells Fargo & Company'), ('T','AT&T Inc.'), ('PG','The Procter & Gamble Company'), ('BAC','Bank of America Corporation'), ('CVX','Chevron Corporation'), ('VZ','Verizon Communications Inc.'), ('BABA','Alibaba Group Holding Limited'), ('CHL','China Mobile Limited'), ('WMT','Walmart Inc.'), ('PTR','PetroChina Company Limited'), ('PFE','Pfizer Inc.'), ('V','Visa Inc.'), ('TM','Toyota Motor Corporation'), ('KO','The Coca-Cola Company'), ('SHEL','Shell plc'), ('NVS','Novartis AG'), ('INTC','Intel Corporation'), ('C','Citigroup Inc.'), ('BUD','Anheuser-Busch InBev SA/NV'), ('DIS','The Walt Disney Company'), ('CMCSA','Comcast Corporation'), ('HD','The Home Depot, Inc.'), ('MRK','Merck & Co., Inc.'), ('HSBC','HSBC Holdings plc'), ('IBM','International Business Machines Corporation'), ('ORCL','Oracle Corporation'), ('UNH','UnitedHealth Group Incorporated'), ('CSCO','Cisco Systems, Inc.'), ('PEP','PepsiCo, Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('PM','Philip Morris International Inc.'), ('BTI','British American Tobacco p.l.c.'), ('MO','Altria Group, Inc.'), ('TTE','TotalEnergies SE'), ('UL','Unilever PLC'), ('SLB','SLB N.V.'), ('BP','BP p.l.c.'), ('MA','Mastercard Incorporated'), ('AMGN','Amgen Inc.'), ('MMM','3M Company'), ('KHC','The Kraft Heinz Company'), ('SNY','Sanofi'), ('SAP','SAP SE'), ('ABBV','AbbVie Inc.'), ('MCD',"McDonald's Corporation"), ('RY','Royal Bank of Canada'), ('UPS','United Parcel Service, Inc.'), ('MDT','Medtronic plc'), ('BMY','Bristol-Myers Squibb Company'), ('QCOM','QUALCOMM Incorporated'), ('BA','The Boeing Company'), ('BHP','BHP Group Limited'), ('GS','The Goldman Sachs Group, Inc.'), ('GILD','Gilead Sciences, Inc.'), ('GSK','GSK plc'), ('NVO','Novo Nordisk A/S'), ('SNP','China Petroleum & Chemical Corporation (Sinopec)'), ('TD','The Toronto-Dominion Bank'), ('LFC','China Life Insurance Company Limited'), ('RTX','RTX Corporation'), ('CELG','Celgene Corporation'), ('HON','Honeywell International Inc.'), ('USB','U.S. Bancorp'), ('MUFG','Mitsubishi UFJ Financial Group, Inc.'), ('UNP','Union Pacific Corporation'), ('NKE','NIKE, Inc.'), ('CVS','CVS Health Corporation'), ('LLY','Eli Lilly and Company'), ('SBUX','Starbucks Corporation'), ('ACN','Accenture plc'), ('MS','Morgan Stanley'), ('AGN','Allergan plc'), ('RAI','Reynolds American Inc.'), ('CHTR','Charter Communications, Inc.'), ('ABEV','Ambev S.A.'), ('LMT','Lockheed Martin Corporation'), ('TXN','Texas Instruments Incorporated'), ('TWX','Time Warner Inc.'), ('BKNG','Booking Holdings Inc.'), ('DEO','Diageo plc'), ('AVGO','Broadcom Inc.'), ('COST','Costco Wholesale Corporation'), ('RIO','Rio Tinto Group'), ('AZN','AstraZeneca PLC'), ('MDLZ','Mondelez International, Inc.'), ('AXP','American Express Company'), ('BNS','The Bank of Nova Scotia'), ('AIG','American International Group, Inc.'), ('ITUB','Itaú Unibanco Holding S.A.'), ('VOD','Vodafone Group Public Limited Company')],
+    2017: [('AAPL','Apple Inc.'), ('GOOGL','Alphabet Inc.'), ('MSFT','Microsoft Corporation'), ('AMZN','Amazon.com, Inc.'), ('META','Meta Platforms, Inc.'), ('BRK-B','Berkshire Hathaway Inc.'), ('BABA','Alibaba Group Holding Limited'), ('JNJ','Johnson & Johnson'), ('JPM','JPMorgan Chase & Co.'), ('XOM','ExxonMobil Holdings Corporation'), ('BAC','Bank of America Corporation'), ('WFC','Wells Fargo & Company'), ('WMT','Walmart Inc.'), ('SHEL','Shell plc'), ('V','Visa Inc.'), ('T','AT&T Inc.'), ('CVX','Chevron Corporation'), ('PG','The Procter & Gamble Company'), ('HD','The Home Depot, Inc.'), ('INTC','Intel Corporation'), ('VZ','Verizon Communications Inc.'), ('PFE','Pfizer Inc.'), ('BUD','Anheuser-Busch InBev SA/NV'), ('PTR','PetroChina Company Limited'), ('UNH','UnitedHealth Group Incorporated'), ('HSBC','HSBC Holdings plc'), ('CHL','China Mobile Limited'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('NVS','Novartis AG'), ('C','Citigroup Inc.'), ('ORCL','Oracle Corporation'), ('KO','The Coca-Cola Company'), ('TM','Toyota Motor Corporation'), ('CSCO','Cisco Systems, Inc.'), ('CMCSA','Comcast Corporation'), ('BA','The Boeing Company'), ('PEP','PepsiCo, Inc.'), ('UL','Unilever PLC'), ('DWDP','DowDuPont Inc.'), ('BTI','British American Tobacco p.l.c.'), ('PM','Philip Morris International Inc.'), ('DIS','The Walt Disney Company'), ('MA','Mastercard Incorporated'), ('ABBV','AbbVie Inc.'), ('MRK','Merck & Co., Inc.'), ('GE','GE Aerospace'), ('IBM','International Business Machines Corporation'), ('MMM','3M Company'), ('MCD',"McDonald's Corporation"), ('NVO','Novo Nordisk A/S'), ('MO','Altria Group, Inc.'), ('BP','BP p.l.c.'), ('SAP','SAP SE'), ('TTE','TotalEnergies SE'), ('AMGN','Amgen Inc.'), ('BHP','BHP Group Limited'), ('LFC','China Life Insurance Company Limited'), ('RY','Royal Bank of Canada'), ('NVDA','NVIDIA Corporation'), ('HON','Honeywell International Inc.'), ('SNY','Sanofi'), ('MDT','Medtronic plc'), ('SNP','China Petroleum & Chemical Corporation (Sinopec)'), ('TD','The Toronto-Dominion Bank'), ('UNP','Union Pacific Corporation'), ('AVGO','Broadcom Inc.'), ('MUFG','Mitsubishi UFJ Financial Group, Inc.'), ('TXN','Texas Instruments Incorporated'), ('UPS','United Parcel Service, Inc.'), ('NKE','NIKE, Inc.'), ('RTX','RTX Corporation'), ('ABEV','Ambev S.A.'), ('ACN','Accenture plc'), ('DEO','Diageo plc'), ('BMY','Bristol-Myers Squibb Company'), ('ABT','Abbott Laboratories'), ('GS','The Goldman Sachs Group, Inc.'), ('RIO','Rio Tinto Group'), ('MS','Morgan Stanley'), ('KHC','The Kraft Heinz Company'), ('QCOM','QUALCOMM Incorporated'), ('CAT','Caterpillar Inc.'), ('GILD','Gilead Sciences, Inc.'), ('SLB','SLB N.V.'), ('LLY','Eli Lilly and Company'), ('LMT','Lockheed Martin Corporation'), ('USB','U.S. Bancorp'), ('PYPL','PayPal Holdings, Inc.'), ('AZN','AstraZeneca PLC'), ('GSK','GSK plc'), ('HDB','HDFC Bank Limited'), ('ADBE','Adobe Inc.'), ('AXP','American Express Company'), ('VOD','Vodafone Group Public Limited Company'), ('BKNG','Booking Holdings Inc.'), ('ITUB','Itaú Unibanco Holding S.A.'), ('NFLX','Netflix, Inc.'), ('BLK','BlackRock, Inc.'), ('COST','Costco Wholesale Corporation'), ('SBUX','Starbucks Corporation')],
+    2018: [('MSFT','Microsoft Corporation'), ('AAPL','Apple Inc.'), ('AMZN','Amazon.com, Inc.'), ('GOOGL','Alphabet Inc.'), ('BRK-B','Berkshire Hathaway Inc.'), ('META','Meta Platforms, Inc.'), ('BABA','Alibaba Group Holding Limited'), ('JNJ','Johnson & Johnson'), ('JPM','JPMorgan Chase & Co.'), ('V','Visa Inc.'), ('XOM','ExxonMobil Holdings Corporation'), ('WMT','Walmart Inc.'), ('PFE','Pfizer Inc.'), ('SHEL','Shell plc'), ('BAC','Bank of America Corporation'), ('UNH','UnitedHealth Group Incorporated'), ('VZ','Verizon Communications Inc.'), ('PG','The Procter & Gamble Company'), ('WFC','Wells Fargo & Company'), ('INTC','Intel Corporation'), ('CVX','Chevron Corporation'), ('T','AT&T Inc.'), ('KO','The Coca-Cola Company'), ('NVS','Novartis AG'), ('MRK','Merck & Co., Inc.'), ('CHL','China Mobile Limited'), ('MA','Mastercard Incorporated'), ('CSCO','Cisco Systems, Inc.'), ('HD','The Home Depot, Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('BA','The Boeing Company'), ('PTR','PetroChina Company Limited'), ('TM','Toyota Motor Corporation'), ('HSBC','HSBC Holdings plc'), ('DIS','The Walt Disney Company'), ('ORCL','Oracle Corporation'), ('UL','Unilever PLC'), ('PEP','PepsiCo, Inc.'), ('CMCSA','Comcast Corporation'), ('ABBV','AbbVie Inc.'), ('MCD',"McDonald's Corporation"), ('BUD','Anheuser-Busch InBev SA/NV'), ('TTE','TotalEnergies SE'), ('BHP','BHP Group Limited'), ('C','Citigroup Inc.'), ('ABT','Abbott Laboratories'), ('BP','BP p.l.c.'), ('AMGN','Amgen Inc.'), ('LLY','Eli Lilly and Company'), ('MDT','Medtronic plc'), ('DWDP','DowDuPont Inc.'), ('SAP','SAP SE'), ('NKE','NIKE, Inc.'), ('NFLX','Netflix, Inc.'), ('NVO','Novo Nordisk A/S'), ('MMM','3M Company'), ('ADBE','Adobe Inc.'), ('SNY','Sanofi'), ('CRM','Salesforce, Inc.'), ('PM','Philip Morris International Inc.'), ('AVGO','Broadcom Inc.'), ('IBM','International Business Machines Corporation'), ('UNP','Union Pacific Corporation'), ('PYPL','PayPal Holdings, Inc.'), ('RY','Royal Bank of Canada'), ('HON','Honeywell International Inc.'), ('AZN','AstraZeneca PLC'), ('DEO','Diageo plc'), ('GSK','GSK plc'), ('ACN','Accenture plc'), ('MO','Altria Group, Inc.'), ('TD','The Toronto-Dominion Bank'), ('TXN','Texas Instruments Incorporated'), ('FOXA','Twenty-First Century Fox, Inc.'), ('TMO','Thermo Fisher Scientific Inc.'), ('COST','Costco Wholesale Corporation'), ('HDB','HDFC Bank Limited'), ('ITUB','Itaú Unibanco Holding S.A.'), ('SNP','China Petroleum & Chemical Corporation (Sinopec)'), ('LIN','Linde plc'), ('RIO','Rio Tinto Group'), ('RTX','RTX Corporation'), ('PBR','Petróleo Brasileiro S.A. - Petrobras'), ('BMY','Bristol-Myers Squibb Company'), ('UPS','United Parcel Service, Inc.'), ('NEE','NextEra Energy, Inc.'), ('AXP','American Express Company'), ('NVDA','NVIDIA Corporation'), ('GILD','Gilead Sciences, Inc.'), ('SBUX','Starbucks Corporation'), ('BKNG','Booking Holdings Inc.'), ('BTI','British American Tobacco p.l.c.'), ('LFC','China Life Insurance Company Limited'), ('CAT','Caterpillar Inc.'), ('LMT','Lockheed Martin Corporation'), ('LOW',"Lowe's Companies, Inc."), ('USB','U.S. Bancorp'), ('DHR','Danaher Corporation'), ('COP','ConocoPhillips'), ('EQNR','Equinor ASA')],
+    2019: [('AAPL','Apple Inc.'), ('MSFT','Microsoft Corporation'), ('GOOGL','Alphabet Inc.'), ('AMZN','Amazon.com, Inc.'), ('META','Meta Platforms, Inc.'), ('BRK-B','Berkshire Hathaway Inc.'), ('BABA','Alibaba Group Holding Limited'), ('JPM','JPMorgan Chase & Co.'), ('V','Visa Inc.'), ('JNJ','Johnson & Johnson'), ('WMT','Walmart Inc.'), ('BAC','Bank of America Corporation'), ('PG','The Procter & Gamble Company'), ('MA','Mastercard Incorporated'), ('XOM','ExxonMobil Holdings Corporation'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('T','AT&T Inc.'), ('UNH','UnitedHealth Group Incorporated'), ('DIS','The Walt Disney Company'), ('INTC','Intel Corporation'), ('VZ','Verizon Communications Inc.'), ('SHEL','Shell plc'), ('HD','The Home Depot, Inc.'), ('KO','The Coca-Cola Company'), ('MRK','Merck & Co., Inc.'), ('CVX','Chevron Corporation'), ('WFC','Wells Fargo & Company'), ('NVS','Novartis AG'), ('PFE','Pfizer Inc.'), ('CMCSA','Comcast Corporation'), ('CSCO','Cisco Systems, Inc.'), ('TM','Toyota Motor Corporation'), ('PEP','PepsiCo, Inc.'), ('BA','The Boeing Company'), ('C','Citigroup Inc.'), ('CHL','China Mobile Limited'), ('ORCL','Oracle Corporation'), ('UL','Unilever PLC'), ('BUD','Anheuser-Busch InBev SA/NV'), ('SAP','SAP SE'), ('ADBE','Adobe Inc.'), ('HSBC','HSBC Holdings plc'), ('NKE','NIKE, Inc.'), ('ABT','Abbott Laboratories'), ('MDT','Medtronic plc'), ('MCD',"McDonald's Corporation"), ('TTE','TotalEnergies SE'), ('PTR','PetroChina Company Limited'), ('CRM','Salesforce, Inc.'), ('NVDA','NVIDIA Corporation'), ('AMGN','Amgen Inc.'), ('NVO','Novo Nordisk A/S'), ('NFLX','Netflix, Inc.'), ('ACN','Accenture plc'), ('BHP','BHP Group Limited'), ('PM','Philip Morris International Inc.'), ('ABBV','AbbVie Inc.'), ('TMO','Thermo Fisher Scientific Inc.'), ('COST','Costco Wholesale Corporation'), ('AZN','AstraZeneca PLC'), ('RTX','RTX Corporation'), ('PYPL','PayPal Holdings, Inc.'), ('HON','Honeywell International Inc.'), ('BP','BP p.l.c.'), ('LLY','Eli Lilly and Company'), ('AVGO','Broadcom Inc.'), ('UNP','Union Pacific Corporation'), ('SNY','Sanofi'), ('LFC','China Life Insurance Company Limited'), ('ASML','ASML Holding N.V.'), ('TXN','Texas Instruments Incorporated'), ('IBM','International Business Machines Corporation'), ('NEE','NextEra Energy, Inc.'), ('GSK','GSK plc'), ('HDB','HDFC Bank Limited'), ('LIN','Linde plc'), ('RY','Royal Bank of Canada'), ('DHR','Danaher Corporation'), ('LMT','Lockheed Martin Corporation'), ('DEO','Diageo plc'), ('CHTR','Charter Communications, Inc.'), ('BMY','Bristol-Myers Squibb Company'), ('BTI','British American Tobacco p.l.c.'), ('PBR','Petróleo Brasileiro S.A. - Petrobras'), ('SBUX','Starbucks Corporation'), ('AXP','American Express Company'), ('AMT','American Tower Corporation'), ('TD','The Toronto-Dominion Bank'), ('MMM','3M Company'), ('QCOM','QUALCOMM Incorporated'), ('UPS','United Parcel Service, Inc.'), ('RIO','Rio Tinto Group'), ('GE','GE Aerospace'), ('CVS','CVS Health Corporation'), ('MO','Altria Group, Inc.'), ('USB','U.S. Bancorp'), ('LOW',"Lowe's Companies, Inc."), ('ITUB','Itaú Unibanco Holding S.A.'), ('BKNG','Booking Holdings Inc.'), ('SNP','China Petroleum & Chemical Corporation (Sinopec)')],
+    2020: [('AAPL','Apple Inc.'), ('MSFT','Microsoft Corporation'), ('AMZN','Amazon.com, Inc.'), ('GOOGL','Alphabet Inc.'), ('META','Meta Platforms, Inc.'), ('TSLA','Tesla, Inc.'), ('BABA','Alibaba Group Holding Limited'), ('BRK-B','Berkshire Hathaway Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('V','Visa Inc.'), ('JNJ','Johnson & Johnson'), ('WMT','Walmart Inc.'), ('JPM','JPMorgan Chase & Co.'), ('MA','Mastercard Incorporated'), ('PG','The Procter & Gamble Company'), ('UNH','UnitedHealth Group Incorporated'), ('DIS','The Walt Disney Company'), ('NVDA','NVIDIA Corporation'), ('HD','The Home Depot, Inc.'), ('PYPL','PayPal Holdings, Inc.'), ('BAC','Bank of America Corporation'), ('VZ','Verizon Communications Inc.'), ('ADBE','Adobe Inc.'), ('CMCSA','Comcast Corporation'), ('NFLX','Netflix, Inc.'), ('KO','The Coca-Cola Company'), ('NKE','NIKE, Inc.'), ('NVS','Novartis AG'), ('TM','Toyota Motor Corporation'), ('PDD','PDD Holdings Inc.'), ('MRK','Merck & Co., Inc.'), ('PEP','PepsiCo, Inc.'), ('T','AT&T Inc.'), ('PFE','Pfizer Inc.'), ('INTC','Intel Corporation'), ('ASML','ASML Holding N.V.'), ('CRM','Salesforce, Inc.'), ('ABT','Abbott Laboratories'), ('ORCL','Oracle Corporation'), ('ABBV','AbbVie Inc.'), ('CSCO','Cisco Systems, Inc.'), ('TMO','Thermo Fisher Scientific Inc.'), ('AVGO','Broadcom Inc.'), ('XOM','ExxonMobil Holdings Corporation'), ('ACN','Accenture plc'), ('QCOM','QUALCOMM Incorporated'), ('TMUS','T-Mobile US, Inc.'), ('COST','Costco Wholesale Corporation'), ('BHP','BHP Group Limited'), ('NVO','Novo Nordisk A/S'), ('LLY','Eli Lilly and Company'), ('MCD',"McDonald's Corporation"), ('UL','Unilever PLC'), ('DHR','Danaher Corporation'), ('CVX','Chevron Corporation'), ('MDT','Medtronic plc'), ('SAP','SAP SE'), ('NEE','NextEra Energy, Inc.'), ('TXN','Texas Instruments Incorporated'), ('HON','Honeywell International Inc.'), ('UPS','United Parcel Service, Inc.'), ('BUD','Anheuser-Busch InBev SA/NV'), ('UNP','Union Pacific Corporation'), ('BMY','Bristol-Myers Squibb Company'), ('LFC','China Life Insurance Company Limited'), ('SHEL','Shell plc'), ('LIN','Linde plc'), ('SHOP','Shopify Inc.'), ('JD','JD.com, Inc.'), ('CHTR','Charter Communications, Inc.'), ('AMGN','Amgen Inc.'), ('HDB','HDFC Bank Limited'), ('AZN','AstraZeneca PLC'), ('PM','Philip Morris International Inc.'), ('C','Citigroup Inc.'), ('SBUX','Starbucks Corporation'), ('WFC','Wells Fargo & Company'), ('MS','Morgan Stanley'), ('SONY','Sony Group Corporation'), ('RIO','Rio Tinto Group'), ('SNY','Sanofi'), ('BA','The Boeing Company'), ('LOW',"Lowe's Companies, Inc."), ('CHL','China Mobile Limited'), ('RY','Royal Bank of Canada'), ('IBM','International Business Machines Corporation'), ('AMD','Advanced Micro Devices, Inc.'), ('BLK','BlackRock, Inc.'), ('PTR','PetroChina Company Limited'), ('TTE','TotalEnergies SE'), ('RTX','RTX Corporation'), ('NOW','ServiceNow, Inc.'), ('HSBC','HSBC Holdings plc'), ('TD','The Toronto-Dominion Bank'), ('DEO','Diageo plc'), ('MMM','3M Company'), ('ZM','Zoom Communications, Inc.'), ('INTU','Intuit Inc.'), ('AMT','American Tower Corporation'), ('SCHW','The Charles Schwab Corporation')],
+    2021: [('AAPL','Apple Inc.'), ('MSFT','Microsoft Corporation'), ('GOOGL','Alphabet Inc.'), ('AMZN','Amazon.com, Inc.'), ('TSLA','Tesla, Inc.'), ('META','Meta Platforms, Inc.'), ('NVDA','NVIDIA Corporation'), ('BRK-B','Berkshire Hathaway Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('UNH','UnitedHealth Group Incorporated'), ('JPM','JPMorgan Chase & Co.'), ('V','Visa Inc.'), ('JNJ','Johnson & Johnson'), ('HD','The Home Depot, Inc.'), ('WMT','Walmart Inc.'), ('PG','The Procter & Gamble Company'), ('BAC','Bank of America Corporation'), ('MA','Mastercard Incorporated'), ('PFE','Pfizer Inc.'), ('ASML','ASML Holding N.V.'), ('BABA','Alibaba Group Holding Limited'), ('DIS','The Walt Disney Company'), ('AVGO','Broadcom Inc.'), ('ACN','Accenture plc'), ('ADBE','Adobe Inc.'), ('CSCO','Cisco Systems, Inc.'), ('NFLX','Netflix, Inc.'), ('LLY','Eli Lilly and Company'), ('NKE','NIKE, Inc.'), ('TMO','Thermo Fisher Scientific Inc.'), ('XOM','ExxonMobil Holdings Corporation'), ('NVO','Novo Nordisk A/S'), ('TM','Toyota Motor Corporation'), ('KO','The Coca-Cola Company'), ('COST','Costco Wholesale Corporation'), ('CRM','Salesforce, Inc.'), ('ABT','Abbott Laboratories'), ('PEP','PepsiCo, Inc.'), ('ABBV','AbbVie Inc.'), ('DHR','Danaher Corporation'), ('ORCL','Oracle Corporation'), ('CMCSA','Comcast Corporation'), ('CVX','Chevron Corporation'), ('PYPL','PayPal Holdings, Inc.'), ('VZ','Verizon Communications Inc.'), ('INTC','Intel Corporation'), ('QCOM','QUALCOMM Incorporated'), ('MCD',"McDonald's Corporation"), ('NVS','Novartis AG'), ('MRK','Merck & Co., Inc.'), ('WFC','Wells Fargo & Company'), ('UPS','United Parcel Service, Inc.'), ('NEE','NextEra Energy, Inc.'), ('INTU','Intuit Inc.'), ('LIN','Linde plc'), ('MS','Morgan Stanley'), ('T','AT&T Inc.'), ('AZN','AstraZeneca PLC'), ('LOW',"Lowe's Companies, Inc."), ('TXN','Texas Instruments Incorporated'), ('AMD','Advanced Micro Devices, Inc.'), ('SHOP','Shopify Inc.'), ('SHEL','Shell plc'), ('SAP','SAP SE'), ('UNP','Union Pacific Corporation'), ('SCHW','The Charles Schwab Corporation'), ('SONY','Sony Group Corporation'), ('BHP','BHP Group Limited'), ('RY','Royal Bank of Canada'), ('PM','Philip Morris International Inc.'), ('BX','Blackstone Inc.'), ('TMUS','T-Mobile US, Inc.'), ('HON','Honeywell International Inc.'), ('DEO','Diageo plc'), ('UL','Unilever PLC'), ('TD','The Toronto-Dominion Bank'), ('AMAT','Applied Materials, Inc.'), ('MDT','Medtronic plc'), ('BLK','BlackRock, Inc.'), ('BMY','Bristol-Myers Squibb Company'), ('SBUX','Starbucks Corporation'), ('CVS','CVS Health Corporation'), ('PTR','PetroChina Company Limited'), ('EL','The Estée Lauder Companies Inc.'), ('AMT','American Tower Corporation'), ('TTE','TotalEnergies SE'), ('NOW','ServiceNow, Inc.'), ('RTX','RTX Corporation'), ('ISRG','Intuitive Surgical, Inc.'), ('GS','The Goldman Sachs Group, Inc.'), ('AMGN','Amgen Inc.'), ('AXP','American Express Company'), ('SNY','Sanofi'), ('HSBC','HSBC Holdings plc'), ('PLD','Prologis, Inc.'), ('SE','Sea Limited'), ('BUD','Anheuser-Busch InBev SA/NV'), ('IBM','International Business Machines Corporation'), ('C','Citigroup Inc.'), ('HDB','HDFC Bank Limited')],
+    2022: [('AAPL','Apple Inc.'), ('MSFT','Microsoft Corporation'), ('GOOGL','Alphabet Inc.'), ('AMZN','Amazon.com, Inc.'), ('BRK-B','Berkshire Hathaway Inc.'), ('UNH','UnitedHealth Group Incorporated'), ('JNJ','Johnson & Johnson'), ('XOM','ExxonMobil Holdings Corporation'), ('V','Visa Inc.'), ('JPM','JPMorgan Chase & Co.'), ('TSLA','Tesla, Inc.'), ('WMT','Walmart Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('NVDA','NVIDIA Corporation'), ('PG','The Procter & Gamble Company'), ('LLY','Eli Lilly and Company'), ('CVX','Chevron Corporation'), ('MA','Mastercard Incorporated'), ('HD','The Home Depot, Inc.'), ('META','Meta Platforms, Inc.'), ('NVO','Novo Nordisk A/S'), ('PFE','Pfizer Inc.'), ('ABBV','AbbVie Inc.'), ('MRK','Merck & Co., Inc.'), ('KO','The Coca-Cola Company'), ('BAC','Bank of America Corporation'), ('PEP','PepsiCo, Inc.'), ('AVGO','Broadcom Inc.'), ('BABA','Alibaba Group Holding Limited'), ('ORCL','Oracle Corporation'), ('SHEL','Shell plc'), ('ASML','ASML Holding N.V.'), ('TMO','Thermo Fisher Scientific Inc.'), ('AZN','AstraZeneca PLC'), ('COST','Costco Wholesale Corporation'), ('NVS','Novartis AG'), ('CSCO','Cisco Systems, Inc.'), ('DHR','Danaher Corporation'), ('MCD',"McDonald's Corporation"), ('ABT','Abbott Laboratories'), ('TM','Toyota Motor Corporation'), ('NKE','NIKE, Inc.'), ('ACN','Accenture plc'), ('TMUS','T-Mobile US, Inc.'), ('NEE','NextEra Energy, Inc.'), ('VZ','Verizon Communications Inc.'), ('TTE','TotalEnergies SE'), ('LIN','Linde plc'), ('DIS','The Walt Disney Company'), ('WFC','Wells Fargo & Company'), ('BHP','BHP Group Limited'), ('PM','Philip Morris International Inc.'), ('ADBE','Adobe Inc.'), ('SCHW','The Charles Schwab Corporation'), ('BMY','Bristol-Myers Squibb Company'), ('CMCSA','Comcast Corporation'), ('UPS','United Parcel Service, Inc.'), ('TXN','Texas Instruments Incorporated'), ('RTX','RTX Corporation'), ('COP','ConocoPhillips'), ('HON','Honeywell International Inc.'), ('MS','Morgan Stanley'), ('AMGN','Amgen Inc.'), ('CRM','Salesforce, Inc.'), ('NFLX','Netflix, Inc.'), ('T','AT&T Inc.'), ('RY','Royal Bank of Canada'), ('HSBC','HSBC Holdings plc'), ('UL','Unilever PLC'), ('DE','Deere & Company'), ('LMT','Lockheed Martin Corporation'), ('IBM','International Business Machines Corporation'), ('UNP','Union Pacific Corporation'), ('HDB','HDFC Bank Limited'), ('CAT','Caterpillar Inc.'), ('QCOM','QUALCOMM Incorporated'), ('ELV','Elevance Health, Inc.'), ('CVS','CVS Health Corporation'), ('SNY','Sanofi'), ('SAP','SAP SE'), ('BUD','Anheuser-Busch InBev SA/NV'), ('LOW',"Lowe's Companies, Inc."), ('TD','The Toronto-Dominion Bank'), ('GS','The Goldman Sachs Group, Inc.'), ('RIO','Rio Tinto Group'), ('EQNR','Equinor ASA'), ('SBUX','Starbucks Corporation'), ('BA','The Boeing Company'), ('DEO','Diageo plc'), ('AXP','American Express Company'), ('INTU','Intuit Inc.'), ('SPGI','S&P Global Inc.'), ('INTC','Intel Corporation'), ('BP','BP p.l.c.'), ('GILD','Gilead Sciences, Inc.'), ('BLK','BlackRock, Inc.'), ('AMD','Advanced Micro Devices, Inc.'), ('PLD','Prologis, Inc.'), ('MDT','Medtronic plc'), ('PDD','PDD Holdings Inc.')],
+    2023: [('AAPL','Apple Inc.'), ('MSFT','Microsoft Corporation'), ('GOOGL','Alphabet Inc.'), ('AMZN','Amazon.com, Inc.'), ('NVDA','NVIDIA Corporation'), ('META','Meta Platforms, Inc.'), ('TSLA','Tesla, Inc.'), ('BRK-B','Berkshire Hathaway Inc.'), ('LLY','Eli Lilly and Company'), ('V','Visa Inc.'), ('AVGO','Broadcom Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('JPM','JPMorgan Chase & Co.'), ('UNH','UnitedHealth Group Incorporated'), ('NVO','Novo Nordisk A/S'), ('WMT','Walmart Inc.'), ('MA','Mastercard Incorporated'), ('XOM','ExxonMobil Holdings Corporation'), ('JNJ','Johnson & Johnson'), ('PG','The Procter & Gamble Company'), ('HD','The Home Depot, Inc.'), ('ASML','ASML Holding N.V.'), ('COST','Costco Wholesale Corporation'), ('ORCL','Oracle Corporation'), ('CVX','Chevron Corporation'), ('MRK','Merck & Co., Inc.'), ('ABBV','AbbVie Inc.'), ('ADBE','Adobe Inc.'), ('BAC','Bank of America Corporation'), ('KO','The Coca-Cola Company'), ('CRM','Salesforce, Inc.'), ('TM','Toyota Motor Corporation'), ('AMD','Advanced Micro Devices, Inc.'), ('ACN','Accenture plc'), ('PEP','PepsiCo, Inc.'), ('SHEL','Shell plc'), ('MCD',"McDonald's Corporation"), ('NFLX','Netflix, Inc.'), ('INTC','Intel Corporation'), ('AZN','AstraZeneca PLC'), ('NVS','Novartis AG'), ('CSCO','Cisco Systems, Inc.'), ('TMO','Thermo Fisher Scientific Inc.'), ('PDD','PDD Holdings Inc.'), ('LIN','Linde plc'), ('BABA','Alibaba Group Holding Limited'), ('ABT','Abbott Laboratories'), ('TMUS','T-Mobile US, Inc.'), ('SAP','SAP SE'), ('WFC','Wells Fargo & Company'), ('CMCSA','Comcast Corporation'), ('INTU','Intuit Inc.'), ('BHP','BHP Group Limited'), ('DHR','Danaher Corporation'), ('DIS','The Walt Disney Company'), ('NKE','NIKE, Inc.'), ('HSBC','HSBC Holdings plc'), ('PFE','Pfizer Inc.'), ('TTE','TotalEnergies SE'), ('QCOM','QUALCOMM Incorporated'), ('VZ','Verizon Communications Inc.'), ('BA','The Boeing Company'), ('TXN','Texas Instruments Incorporated'), ('AMGN','Amgen Inc.'), ('MS','Morgan Stanley'), ('BX','Blackstone Inc.'), ('CAT','Caterpillar Inc.'), ('UNP','Union Pacific Corporation'), ('IBM','International Business Machines Corporation'), ('PM','Philip Morris International Inc.'), ('NOW','ServiceNow, Inc.'), ('RY','Royal Bank of Canada'), ('SPGI','S&P Global Inc.'), ('GE','GE Aerospace'), ('HON','Honeywell International Inc.'), ('COP','ConocoPhillips'), ('AXP','American Express Company'), ('AMAT','Applied Materials, Inc.'), ('UPS','United Parcel Service, Inc.'), ('BUD','Anheuser-Busch InBev SA/NV'), ('LOW',"Lowe's Companies, Inc."), ('UBER','Uber Technologies, Inc.'), ('GS','The Goldman Sachs Group, Inc.'), ('SCHW','The Charles Schwab Corporation'), ('HDB','HDFC Bank Limited'), ('NEE','NextEra Energy, Inc.'), ('SNY','Sanofi'), ('BKNG','Booking Holdings Inc.'), ('PLD','Prologis, Inc.'), ('UL','Unilever PLC'), ('RIO','Rio Tinto Group'), ('RTX','RTX Corporation'), ('BLK','BlackRock, Inc.'), ('T','AT&T Inc.'), ('ISRG','Intuitive Surgical, Inc.'), ('SONY','Sony Group Corporation'), ('TD','The Toronto-Dominion Bank'), ('SYK','Stryker Corporation'), ('LMT','Lockheed Martin Corporation'), ('DE','Deere & Company')],
+    2024: [('AAPL','Apple Inc.'), ('NVDA','NVIDIA Corporation'), ('MSFT','Microsoft Corporation'), ('GOOGL','Alphabet Inc.'), ('AMZN','Amazon.com, Inc.'), ('META','Meta Platforms, Inc.'), ('TSLA','Tesla, Inc.'), ('AVGO','Broadcom Inc.'), ('BRK-B','Berkshire Hathaway Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('LLY','Eli Lilly and Company'), ('WMT','Walmart Inc.'), ('JPM','JPMorgan Chase & Co.'), ('V','Visa Inc.'), ('MA','Mastercard Incorporated'), ('XOM','ExxonMobil Holdings Corporation'), ('ORCL','Oracle Corporation'), ('UNH','UnitedHealth Group Incorporated'), ('COST','Costco Wholesale Corporation'), ('PG','The Procter & Gamble Company'), ('NVO','Novo Nordisk A/S'), ('HD','The Home Depot, Inc.'), ('NFLX','Netflix, Inc.'), ('JNJ','Johnson & Johnson'), ('BAC','Bank of America Corporation'), ('CRM','Salesforce, Inc.'), ('ABBV','AbbVie Inc.'), ('SAP','SAP SE'), ('ASML','ASML Holding N.V.'), ('KO','The Coca-Cola Company'), ('CVX','Chevron Corporation'), ('TMUS','T-Mobile US, Inc.'), ('TM','Toyota Motor Corporation'), ('MRK','Merck & Co., Inc.'), ('ACN','Accenture plc'), ('CSCO','Cisco Systems, Inc.'), ('WFC','Wells Fargo & Company'), ('NOW','ServiceNow, Inc.'), ('AXP','American Express Company'), ('PEP','PepsiCo, Inc.'), ('MCD',"McDonald's Corporation"), ('BX','Blackstone Inc.'), ('IBM','International Business Machines Corporation'), ('SHEL','Shell plc'), ('AZN','AstraZeneca PLC'), ('MS','Morgan Stanley'), ('DIS','The Walt Disney Company'), ('LIN','Linde plc'), ('TMO','Thermo Fisher Scientific Inc.'), ('BABA','Alibaba Group Holding Limited'), ('ABT','Abbott Laboratories'), ('AMD','Advanced Micro Devices, Inc.'), ('ADBE','Adobe Inc.'), ('NVS','Novartis AG'), ('HSBC','HSBC Holdings plc'), ('PM','Philip Morris International Inc.'), ('ISRG','Intuitive Surgical, Inc.'), ('GE','GE Aerospace'), ('GS','The Goldman Sachs Group, Inc.'), ('INTU','Intuit Inc.'), ('CAT','Caterpillar Inc.'), ('PLTR','Palantir Technologies Inc.'), ('TXN','Texas Instruments Incorporated'), ('QCOM','QUALCOMM Incorporated'), ('RY','Royal Bank of Canada'), ('VZ','Verizon Communications Inc.'), ('DHR','Danaher Corporation'), ('BKNG','Booking Holdings Inc.'), ('T','AT&T Inc.'), ('HDB','HDFC Bank Limited'), ('BLK','BlackRock, Inc.'), ('SPGI','S&P Global Inc.'), ('RTX','RTX Corporation'), ('PFE','Pfizer Inc.'), ('NEE','NextEra Energy, Inc.'), ('HON','Honeywell International Inc.'), ('MUFG','Mitsubishi UFJ Financial Group, Inc.'), ('CMCSA','Comcast Corporation'), ('UL','Unilever PLC'), ('PGR','The Progressive Corporation'), ('AMGN','Amgen Inc.'), ('LOW',"Lowe's Companies, Inc."), ('ANET','Arista Networks, Inc.'), ('UNP','Union Pacific Corporation'), ('SHOP','Shopify Inc.'), ('SYK','Stryker Corporation'), ('TJX','The TJX Companies, Inc.'), ('SCHW','The Charles Schwab Corporation'), ('PDD','PDD Holdings Inc.'), ('C','Citigroup Inc.'), ('AMAT','Applied Materials, Inc.'), ('BSX','Boston Scientific Corporation'), ('KKR','KKR & Co. Inc.'), ('ETN','Eaton Corporation plc'), ('TTE','TotalEnergies SE'), ('ARM','Arm Holdings plc'), ('SONY','Sony Group Corporation'), ('UBER','Uber Technologies, Inc.'), ('BHP','BHP Group Limited'), ('SNY','Sanofi')],
+    2025: [('NVDA','NVIDIA Corporation'), ('AAPL','Apple Inc.'), ('GOOGL','Alphabet Inc.'), ('MSFT','Microsoft Corporation'), ('AMZN','Amazon.com, Inc.'), ('META','Meta Platforms, Inc.'), ('AVGO','Broadcom Inc.'), ('TSLA','Tesla, Inc.'), ('TSM','Taiwan Semiconductor Manufacturing Company Limited'), ('BRK-B','Berkshire Hathaway Inc.'), ('LLY','Eli Lilly and Company'), ('WMT','Walmart Inc.'), ('JPM','JPMorgan Chase & Co.'), ('V','Visa Inc.'), ('ORCL','Oracle Corporation'), ('MA','Mastercard Incorporated'), ('XOM','ExxonMobil Holdings Corporation'), ('JNJ','Johnson & Johnson'), ('PLTR','Palantir Technologies Inc.'), ('ASML','ASML Holding N.V.'), ('ABBV','AbbVie Inc.'), ('BAC','Bank of America Corporation'), ('NFLX','Netflix, Inc.'), ('COST','Costco Wholesale Corporation'), ('AMD','Advanced Micro Devices, Inc.'), ('HD','The Home Depot, Inc.'), ('BABA','Alibaba Group Holding Limited'), ('PG','The Procter & Gamble Company'), ('GE','GE Aerospace'), ('MU','Micron Technology, Inc.'), ('CVX','Chevron Corporation'), ('CSCO','Cisco Systems, Inc.'), ('KO','The Coca-Cola Company'), ('UNH','UnitedHealth Group Incorporated'), ('WFC','Wells Fargo & Company'), ('AZN','AstraZeneca PLC'), ('SAP','SAP SE'), ('HSBC','HSBC Holdings plc'), ('MS','Morgan Stanley'), ('TM','Toyota Motor Corporation'), ('IBM','International Business Machines Corporation'), ('CAT','Caterpillar Inc.'), ('NVS','Novartis AG'), ('GS','The Goldman Sachs Group, Inc.'), ('MRK','Merck & Co., Inc.'), ('AXP','American Express Company'), ('PM','Philip Morris International Inc.'), ('CRM','Salesforce, Inc.'), ('RTX','RTX Corporation'), ('RY','Royal Bank of Canada'), ('APP','AppLovin Corporation'), ('TMUS','T-Mobile US, Inc.'), ('NVO','Novo Nordisk A/S'), ('SHEL','Shell plc'), ('ABT','Abbott Laboratories'), ('TMO','Thermo Fisher Scientific Inc.'), ('MCD',"McDonald's Corporation"), ('LRCX','Lam Research Corporation'), ('SHOP','Shopify Inc.'), ('C','Citigroup Inc.'), ('AMAT','Applied Materials, Inc.'), ('DIS','The Walt Disney Company'), ('ISRG','Intuitive Surgical, Inc.'), ('LIN','Linde plc'), ('PEP','PepsiCo, Inc.'), ('MUFG','Mitsubishi UFJ Financial Group, Inc.'), ('HDB','HDFC Bank Limited'), ('BX','Blackstone Inc.'), ('INTU','Intuit Inc.'), ('QCOM','QUALCOMM Incorporated'), ('SAN','Banco Santander, S.A.'), ('SCHW','The Charles Schwab Corporation'), ('GEV','GE Vernova Inc.'), ('ACN','Accenture plc'), ('AMGN','Amgen Inc.'), ('T','AT&T Inc.'), ('INTC','Intel Corporation'), ('BKNG','Booking Holdings Inc.'), ('VZ','Verizon Communications Inc.'), ('TJX','The TJX Companies, Inc.'), ('UBER','Uber Technologies, Inc.'), ('NEE','NextEra Energy, Inc.'), ('BLK','BlackRock, Inc.'), ('APH','Amphenol Corporation'), ('BA','The Boeing Company'), ('ANET','Arista Networks, Inc.'), ('DHR','Danaher Corporation'), ('UL','Unilever PLC'), ('KLAC','KLA Corporation'), ('NOW','ServiceNow, Inc.'), ('TD','The Toronto-Dominion Bank'), ('PDD','PDD Holdings Inc.'), ('SPGI','S&P Global Inc.'), ('TXN','Texas Instruments Incorporated'), ('COF','Capital One Financial Corporation'), ('BHP','BHP Group Limited'), ('SONY','Sony Group Corporation'), ('GILD','Gilead Sciences, Inc.'), ('UBS','UBS Group AG'), ('ADBE','Adobe Inc.')],
+}
+
+def pit_kr_display_name(code, latest_name):
+    """국내 PIT 종목 표시명: 명칭 변경·동일 명칭 재사용 때문에 코드 병기."""
+    return f"{latest_name}({code})"
+
+def pit_backtest_universe():
+    """연도별 PIT 모집단 -> (표시명 합집합, fetch 이름 맵, 시장 맵, 연도별 모집단).
+
+    연도별 모집단은 리밸런싱 연도 -> 표시명 집합으로, 직전 연말
+    스냅샷을 쓴다(미래 정보 사용 금지). 국내 표시명은 최신 명칭+코드,
+    fetch 이름은 코드.KS/.KQ 양쪽 후보(시장 이전 종목은 현재 접미사에
+    전 기간 히스토리가 있다). 해외 표시명은 티커 그대로다."""
+    latest_name, latest_market = {}, {}
+    for _y in sorted(PIT_KR_MEMBERS):
+        for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
+            latest_name[_code] = _name
+            latest_market[_code] = _mkt
+    universe, fetch_map, market_map, by_year = [], {}, {}, {}
+    for _y in sorted(PIT_SNAPSHOT_META):
+        _members = set()
+        for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
+            _disp = pit_kr_display_name(_code, latest_name[_code])
+            _members.add(_disp)
+            if _disp not in fetch_map:
+                _first = ".KS" if latest_market[_code] == "KOSPI" else ".KQ"
+                _second = ".KQ" if _first == ".KS" else ".KS"
+                fetch_map[_disp] = [f"{_code}{_first}", f"{_code}{_second}"]
+                market_map[_disp] = "한국"
+                universe.append(_disp)
+        for _ticker, _cname in PIT_US_MEMBERS[_y]:
+            _members.add(_ticker)
+            if _ticker not in fetch_map:
+                fetch_map[_ticker] = [_ticker]
+                market_map[_ticker] = "미국"
+                universe.append(_ticker)
+        by_year[_y + 1] = _members
+    return universe, fetch_map, market_map, by_year
+
+def pit_universe_rows():
+    """연도별 모집단 요약 행 (추천종목 탭 표시용)."""
+    rows = []
+    for _y in sorted(PIT_SNAPSHOT_META):
+        _asof, _kr_cut, _us_cut = PIT_SNAPSHOT_META[_y]
+        rows.append({
+            "적용 연도": _y + 1,
+            "모집단 기준일": f"{_y}년말 ({_asof})",
+            "국내 100위": PIT_KR_MEMBERS[_y][-1][1],
+            "국내 컷오프 시총": f"{_kr_cut / 1e12:.2f}조원",
+            "해외 100위": PIT_US_MEMBERS[_y][-1][0],
+            "해외 컷오프 시총": f"${_us_cut / 1e9:.1f}B",
+            "모집단 종목 수": len(PIT_KR_MEMBERS[_y]) + len(PIT_US_MEMBERS[_y]),
+        })
+    return rows
+
+
 THEME_MAP = {
     "AI/반도체": ["NVDA", "TSM", "AVGO", "ASML", "AMD", "QCOM", "삼성전자", "SK하이닉스", "한미반도체"],
     "빅테크": ["AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"],
@@ -2241,8 +2352,8 @@ def bucket_volsurge_score(window: pd.DataFrame) -> tuple:
     최근 5일 평균 거래량이 60일 평균 대비 급증하고 가격이 같은 방향으로
     움직이면 수급 전환 신호로 본다. 2026-12-23 후보 평가(10년·구간
     분리)에서 모든 구간이 벤치마크를 이겨 채택했으나, 백테스트 수치가
-    비현실적으로 커 생존 편향·비용 미반영 영향을 가장 크게 받는
-    전략이다. 화면 캡션의 한계를 반드시 함께 읽어야 한다.
+    비용 미반영 영향을 가장 크게 받는 전략이다(2026-12-28 연도별
+    시점 모집단 적용 전 수치는 생존 편향으로 부풀려져 있었다). 화면 캡션의 한계를 반드시 함께 읽어야 한다.
     - 거래량 급증 35점(5일/60일 평균 1배→0점, 3배→35점)
     - 가격 방향 35점(최근 5일 -2%→0점, +10%→35점)
     - CMF20 30점(-0.1→0점, +0.2→30점)"""
@@ -2398,8 +2509,8 @@ BUCKET_RULE_DETAIL = {
                   "(50~75이면 15점, 80 초과 5점)."),
     "거래량 급증": ("점수 100점 = 거래량 급증 35점(최근 5일 평균/60일 평균 1배→0점, "
                   "3배→35점) + 가격 방향 35점(최근 5일 -2%→0점, +10%→35점) + "
-                  "CMF20 30점(-0.1→0점, +0.2→30점). 백테스트 수치가 비현실적으로 "
-                  "커 생존 편향·비용 미반영 영향을 가장 크게 받는다."),
+                  "CMF20 30점(-0.1→0점, +0.2→30점). 거래비용 미반영 영향을 "
+                  "가장 크게 받는다."),
     "저변동 방어": ("점수 100점 = 저변동 45점(60일 연환산 변동성 15% 이하→45점, "
                   "45%→0점) + 추세 35점(3개월 수익률 -10%→0점, +20%→35점) + "
                   "낙폭 방어 20점(120일 고점 대비 -5% 이내→20점, -25%→0점)."),
@@ -2430,7 +2541,7 @@ STRATEGY_DEFS = [
      "한계": "돌파가 실패하면 고점 매수가 되고, 상대강도 전략과 종목이 겹칠 수 있다."},
     {"이름": "거래량 급증",
      "규칙": "최근 5일 평균 거래량이 60일 평균 대비 급증하고 가격·CMF가 같은 방향인 종목을 고른다.",
-     "한계": "백테스트 수치가 비현실적으로 커 생존 편향·거래비용 미반영 영향을 가장 크게 받는다. 뉴스성 급증은 되돌림이 빠를 수 있다."},
+     "한계": "거래비용 미반영 영향을 가장 크게 받는다. 뉴스성 급증은 되돌림이 빠를 수 있다."},
     {"이름": "저변동 방어",
      "규칙": "변동성이 낮고 추세가 양수이며 고점 대비 낙폭이 작은 종목을 고른다.",
      "한계": "강세장에서는 시장을 따라가지 못할 수 있고, 누적 수익률은 벤치마크와 비슷한 수준이었다(방어 목적)."},
@@ -2441,6 +2552,26 @@ STRATEGY_HORIZON = "앞으로 2주~1달"
 # 전략 변경 히스토리: 전략을 바꿀 때마다 맨 위에 한 줄 추가한다.
 # (날짜, 전략, 변경 내용, 이유)
 STRATEGY_HISTORY = [
+    {"날짜": "2026-12-28", "전략": "전체",
+     "변경 내용": "백테스트 모집단을 연도별 시점(point-in-time) 모집단으로 교체: "
+                 "각 연도는 직전 연말 시총 상위 국내 100(KRX 전종목 시세, "
+                 "코스피+코스닥 보통주) + 해외 100(미국 상장·ADR, "
+                 "StockAnalysis 연말 시총) 안에서만 선정하고 연도가 바뀌면 "
+                 "모집단을 교체한다(2015~2025년말 스냅샷). 상장폐지·피인수 "
+                 "종목 가격은 야후에 없어 KRX·Sina 원본을 파일로 보존해 "
+                 "포함했다(합병 대가는 마지막 종가 이후 미반영). 함께 "
+                 "벤치마크·포트폴리오 달력 불일치 버그를 수정했다: 기존 "
+                 "벤치마크는 정규화 레벨을 평균내 휴장일이 다른 날 12~16% "
+                 "점프가 생겼고, 포트폴리오는 상대 시장 휴장일 다음날 "
+                 "수익률이 누락되고 한쪽 시장만 거래하는 날 비중이 "
+                 "재정규화로 증폭됐다. 벤치마크는 일별 50/50 수익률 "
+                 "복리(가격지수, 배당·환율 미반영), 포트폴리오는 ffill 후 "
+                 "수익률·동일비중 고정으로 바꿨다. 이전 백테스트·벤치마크 "
+                 "수치는 현재 유니버스 생존 편향과 이 왜곡으로 오염돼 "
+                 "새 수치와 직접 비교할 수 없다",
+     "이유": "사용자 지시: 회계연도별 시총 상위 200 모집단으로 생존편향 제거. "
+            "완전 제거는 아니며 연 1회 교체·해외 경계 종목 누락 가능성·"
+            "합병 대가 미반영 한계가 남아 캡션에 명시"},
     {"날짜": "2026-12-23", "전략": "전체",
      "변경 내용": "백테스트 기간 3년 → 10년 연장(2주 간격 리밸런싱 유지, 약 259개 기간), "
                  "구간별 성과(전체/최근 3년/이전/전반/후반) 표시, 상장 후 종가 "
@@ -2631,7 +2762,8 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
                     benchmark: pd.Series | None = None,
                     n: int = 5, years: int = 3,
                     rebalance: str = "monthly",
-                    bench_by_name: dict | None = None) -> dict | None:
+                    bench_by_name: dict | None = None,
+                    universe_by_year: dict | None = None) -> dict | None:
     """버킷 규칙 백테스트 (시뮬레이션). 동일 비중, 상위 n종목.
 
     - rebalance="biweekly"면 2주 간격(10거래일, 주식 전략의 2주~1달
@@ -2640,7 +2772,15 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
       n종목을 골라 다음 리밸런싱일까지 동일 비중으로 보유한다
       (미래 데이터 사용 금지).
     - bench_by_name은 상대강도 전략용 종목별 시장 지수 시리즈다.
-    - 비용·세금·슬리피지는 미반영, 생존 편향 있음(현재 유니버스 기준).
+    - 비용·세금·슬리피지는 미반영. universe_by_year가 있으면 각
+      리밸런싱 연도의 모집단(직전 연말 시총 상위 국내100+해외100)
+      안에서만 선정한다(연도별 시점 모집단, 생존 편향 완화).
+    - 가격 달력: 종목별 ffill 후 수익률을 구해 상대 시장 휴장일
+      다음 거래일 움직임이 누락되지 않게 하고, 보유 비중은 기간
+      내내 동일비중(1/n) 고정이다(결측 수익률은 0). 상장 전 구간은
+      ffill로 가짜 가격을 만들지 않는다(첫 관측 전 NaN 유지).
+      상장폐지 후에는 마지막 종가로 고정돼 0% 수익률로 처리되며
+      합병 대가는 반영되지 않는다.
     - 반환: {"start","end","months","stats","equity"(정규화 100),
       "benchmark_equity", "holdings_last", "detail", "monthly_detail",
       "universe", "n_holdings"} — 데이터가 1년 미만이면 None.
@@ -2687,7 +2827,11 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         period_label = "월"
     if len(rebalance_pairs) < 6:
         return None
-    rets = prices.pct_change()
+    # 달력 불일치 수정: outer join 원본에 pct_change를 하면 상대
+    # 시장만 거래한 날 다음 거래일에 수익률이 NaN이 돼 실제 움직임이
+    # 빠진다. 종목별 ffill(휴장일 수익률 0) 후 pct_change 한다.
+    # 첫 관측 전은 NaN이라 상장 전 가짜 가격이 생기지 않는다.
+    rets = prices.ffill().pct_change(fill_method=None)
     bench_s = None
     if benchmark is not None:
         _b = pd.Series(benchmark).dropna().astype(float).sort_index()
@@ -2733,6 +2877,15 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         # 데이터 없는 종목이 유니버스 순서로 선정될 수 있어 아예 제외한다.
         eligible = [k for k in names
                     if close_idx[k].searchsorted(window_end, side="right") >= 65]
+        pit_label = None
+        if universe_by_year:
+            _yr = window_end.year
+            _pool = universe_by_year.get(_yr)
+            if _pool is None:
+                _prior = [y for y in universe_by_year if y <= _yr]
+                _pool = universe_by_year[max(_prior)] if _prior else set()
+            eligible = [k for k in eligible if k in _pool]
+            pit_label = f"{_yr - 1}년말 국내100+해외100"
         if eligible_first is None:
             eligible_first = len(eligible)
         eligible_last = len(eligible)
@@ -2741,7 +2894,7 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         if bucket == "매크로":
             # 200종목×리밸런싱 회귀를 행렬 연산으로 한 번에 (산식 동일)
             scores = _macro_scores_matrix(
-                frames, names, window_end, mw,
+                frames, eligible, window_end, mw,
                 {"미국 10년물 금리": "diff"})
         else:
             scores = {}
@@ -2765,8 +2918,10 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         seg = rets.loc[(rets.index > window_end) & (rets.index <= nxt), top]
         if seg.empty:
             continue
-        # 종목별 결측일은 그날 보유 종목으로 가중치를 다시 나눈다
-        w = seg.notna().div(seg.notna().sum(axis=1), axis=0).fillna(0)
+        # 동일비중 고정: 한쪽 시장만 거래하는 날 그쪽 종목만으로
+        # 100% 비중이 되는 재정규화를 하지 않는다. 결측(휴장·폐지 후)
+        # 수익률은 0으로 처리한다.
+        w = pd.DataFrame(1.0 / len(top), index=seg.index, columns=top)
         port_ret = (seg.fillna(0) * w).sum(axis=1)
         seg_equity = cur * (1 + port_ret).cumprod()
         cur_before, cur = cur, float(seg_equity.iloc[-1])
@@ -2782,8 +2937,7 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         prev_ratio = (seg_equity / cur_before).shift(1).fillna(1.0)
         contrib = (seg.fillna(0) * w).mul(prev_ratio, axis=0).sum()
         for rank, k in enumerate(top, start=1):
-            stock_ret = float((1 + seg[k].dropna()).prod() - 1) \
-                if seg[k].notna().any() else np.nan
+            stock_ret = float((1 + seg[k].fillna(0)).prod() - 1)
             detail_rows.append({
                 "리밸런싱일": str(window_end.date()),
                 "보유 종료일": str(seg.index[-1].date()),
@@ -2797,6 +2951,8 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
                 "벤치마크 기간수익률(%)": round(bench_period_ret * 100, 2)
                 if not np.isnan(bench_period_ret) else np.nan,
                 "리밸런싱 시점 레짐": round(rs, 1) if rs is not None else np.nan,
+                "모집단": pit_label or "현재 유니버스",
+                "선정 가능 종목수": len(eligible),
             })
         monthly_rows.append({
             "리밸런싱일": str(window_end.date()),
@@ -2812,6 +2968,8 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
             "누적 벤치마크(시작=100)": round(bench_cum, 2)
             if bench_s is not None else np.nan,
             "승패": "승" if port_period_ret > 0 else "패",
+            "모집단": pit_label or "현재 유니버스",
+            "선정 가능 종목수": len(eligible),
         })
     equity = pd.concat(equity_parts) if equity_parts else pd.Series(dtype=float)
     if equity.empty or len(equity) < 60:
@@ -2856,6 +3014,7 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
             "segments": backtest_segment_stats(
                 monthly_rows, end, exact_total=total,
                 exact_bench=(bench_cum / 100.0 - 1) if bench_s is not None else None),
+            "pit_universe": bool(universe_by_year),
             "coverage": {"universe_n": len(names),
                          "eligible_first": eligible_first,
                          "eligible_last": eligible_last},
@@ -4748,7 +4907,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v19-naver-reuters-codes"
+BACKTEST_CACHE_VERSION = "v20-pit-universe-benchmark-fix"
 # 주식 전략 백테스트 기간(년). 연금 ETF는 상장 기간이 짧은 ETF가 많아
 # 3년을 유지한다(사용자 지시는 추천 전략 백테스트 10년 연장).
 STRATEGY_BACKTEST_YEARS = 10
@@ -4812,9 +4971,75 @@ def _shared_backtest_dataset(names, start):
                 _BACKTEST_DATASET_MEMO[key] = (now_ts, fetched)
         return fetched
 
+def benchmark_return_series(component_frames):
+    """벤치마크 시계열을 수익률 기반으로 만든다 (일별 50/50 재조정).
+
+    예전 방식(정규화 레벨을 평균, mean이 NaN을 건너뜀)은 한국·미국
+    휴장일이 달라 한쪽만 거래하는 날 벤치마크가 그 한쪽 지수 레벨로
+    튀어 12~16% 점프가 생겼다. 각 구성 지수의 일별 수익률을 구하고
+    휴장일은 0%로 채운 뒤 동일 가중 수익률을 복리로 누적한다.
+    가격지수 기준이라 배당·환율은 반영되지 않는다."""
+    rets = []
+    for _f in component_frames:
+        if _f is None or _f.empty or "Close" not in _f.columns:
+            return None
+        _s = pd.Series(_f["Close"]).dropna().astype(float).sort_index()
+        if len(_s) < 60:
+            return None
+        rets.append(_s.pct_change(fill_method=None))
+    if not rets:
+        return None
+    frame = pd.concat(rets, axis=1)
+    # 첫 관측 전 수익률 NaN은 0으로 채우지 않는다(구성 지수 시작 전
+    # 구간을 벤치마크에 넣지 않기 위해서다). 시작 후 휴장일만 0%.
+    started = frame.notna().cummax()
+    daily = frame.where(started).fillna(0.0).mean(axis=1)
+    daily = daily[started.all(axis=1)]
+    if len(daily) < 60:
+        return None
+    return (1 + daily).cumprod() * 100
+
+def _pit_delisted_frames():
+    """상장폐지·피인수 종목 가격 파일 -> {표시명: OHLCV 프레임}.
+
+    야후에 없는 종목이라 KRX(국내 11종목)·Sina(해외 9종목+FOX
+    프록시) 원본을 저장소 파일로 보존했다. 파일이 없으면 빈 dict."""
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = {}
+    try:
+        kr = pd.read_csv(os.path.join(here, "pit_kr_delisted_prices.csv"),
+                         dtype={"code": str}, parse_dates=["date"])
+        latest_name = {}
+        for _y in sorted(PIT_KR_MEMBERS):
+            for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
+                latest_name[_code] = _name
+        kr["code"] = kr["code"].astype(str).str.zfill(6)
+        for _code, _g in kr.groupby("code"):
+            _disp = pit_kr_display_name(_code, latest_name.get(_code, _code))
+            out[_disp] = _g.set_index("date").rename(columns={
+                "open": "Open", "high": "High", "low": "Low",
+                "close": "Close", "volume": "Volume"})[
+                ["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    except Exception:
+        pass
+    try:
+        us = pd.read_csv(os.path.join(here, "pit_us_delisted_prices.csv"),
+                         parse_dates=["date"])
+        for _ticker, _g in us.groupby("ticker"):
+            # 구 FOXA(21st Century Fox)는 Class B인 FOX 시리즈로 대체
+            _disp = "FOXA" if _ticker == "FOX" else _ticker
+            out[_disp] = _g.set_index("date").rename(columns={
+                "open": "Open", "high": "High", "low": "Low",
+                "close": "Close", "volume": "Volume"})[
+                ["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    except Exception:
+        pass
+    return out
+
 def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers,
                          rebalance="monthly", bench_fetch_by_name=None,
-                         years=3):
+                         years=3, universe_by_year=None):
     """버킷 백테스트 공통 실행부 (주식·연금 ETF 공용).
 
     universe는 화면 표시명 목록, fetch_map은 표시명 -> fetch_data 이름
@@ -4831,19 +5056,40 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers,
     start = pd.Timestamp.now() - pd.Timedelta(days=years * 365 + 450)
     # 3개 버킷이 같은 데이터셋을 공유한다(합집합 한 번 조회).
     # 시황 버킷의 과거 레짐 팩터도 합집합에 포함돼 있다.
-    names = backtest_dataset_names([fetch_map[n] for n in universe],
+    # fetch 후보가 여럿인 종목(국내 .KS/.KQ)은 1순위만 먼저 받고,
+    # 실패한 종목만 2순위를 받는다(합집합 전체를 두 배로 받지 않기).
+    def _cands(n):
+        _v = fetch_map[n]
+        return list(_v) if isinstance(_v, (list, tuple)) else [_v]
+    def _ok(_d):
+        return (_d is not None and not _d.empty and "Close" in _d.columns
+                and _d["Close"].notna().sum() >= 65)
+    names = backtest_dataset_names([_cands(n)[0] for n in universe],
                                    benchmark_tickers)
     fetched = _shared_backtest_dataset(names, start)
-    ohlcv = {n: fetched[fetch_map[n]] for n in universe
-             if fetch_map[n] in fetched}
+    _retry = [_cands(n)[1] for n in universe
+              if len(_cands(n)) > 1 and not _ok(fetched.get(_cands(n)[0]))]
+    if _retry:
+        fetched = {**fetched,
+                   **_shared_backtest_dataset(tuple(sorted(set(_retry))),
+                                              start)}
+    ohlcv = {}
+    for n in universe:
+        for _cand in _cands(n):
+            if _ok(fetched.get(_cand)):
+                ohlcv[n] = fetched[_cand]
+                break
+    if universe_by_year:
+        # 상장폐지·피인수 종목은 야후에 없어 보존 파일 가격으로 채운다.
+        # FOXA처럼 야후가 다른 회사(현 Fox Corp)를 돌려주는 경우도
+        # 파일 가격이 우선이다.
+        for _disp, _frame in _pit_delisted_frames().items():
+            if _disp in universe:
+                ohlcv[_disp] = _frame
     macro = {lab: pd.Series(fetched[mk]["Close"]).dropna()
              for lab, mk in DAILY_BUCKET_MACRO.items() if mk in fetched}
-    bench = None
-    b_frame = _close_frame_from(fetched, list(benchmark_tickers))
-    if all(t in b_frame.columns for t in benchmark_tickers):
-        parts = [(b_frame[t] / b_frame[t].dropna().iloc[0]).rename(t)
-                 for t in benchmark_tickers]
-        bench = pd.concat(parts, axis=1).mean(axis=1)
+    bench = benchmark_return_series(
+        [fetched.get(t) for t in benchmark_tickers])
     regime_hist = None
     if bucket_name == "시황":
         factor_series = {}
@@ -4868,7 +5114,8 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers,
             if _d is not None and not _d.empty and "Close" in _d.columns:
                 bench_by_name[_nm] = pd.Series(_d["Close"]).dropna().sort_index()
     bt = bucket_backtest(ohlcv, macro, bucket_name, regime_hist, bench, 5, years,
-                         rebalance=rebalance, bench_by_name=bench_by_name)
+                         rebalance=rebalance, bench_by_name=bench_by_name,
+                         universe_by_year=universe_by_year)
     if bt is not None:
         bt["regime_applied"] = regime_hist is not None
     if bt is None:
@@ -4882,16 +5129,19 @@ def _cached_bucket_backtest(bucket_name, day_key):
     10년·2주 간격 리밸런싱, 벤치마크는 S&P500 50% + KOSPI 50%.
     캐시가 살아 있는 동안은 이 함수가 실행되지 않아 데일리 프리페치는
     200일치만 받으면 된다."""
-    universe = DAILY_UNIVERSE_US + DAILY_UNIVERSE_KR
+    # 연도별 시점 모집단: 각 연도는 직전 연말 시총 상위 국내100+해외100
+    # 안에서만 선정한다(현재 유니버스를 과거에 적용하지 않는다).
+    universe, _fetch_map, _market_map, _by_year = pit_backtest_universe()
     # 주식 전략 horizon(2주~1달)에 맞춰 2주 간격 리밸런싱으로 검증한다.
     # 상대강도 전략은 종목 시장 지수(미국 S&P500, 한국 KOSPI)를 쓴다.
-    _bench_map = {n: ("^GSPC" if n in DAILY_UNIVERSE_US else "^KS11")
+    _bench_map = {n: ("^GSPC" if _market_map[n] == "미국" else "^KS11")
                   for n in universe}
     bt = _run_bucket_backtest(bucket_name, universe,
-                              {n: n for n in universe}, ["^GSPC", "^KS11"],
+                              _fetch_map, ["^GSPC", "^KS11"],
                               rebalance="biweekly",
                               bench_fetch_by_name=_bench_map,
-                              years=STRATEGY_BACKTEST_YEARS)
+                              years=STRATEGY_BACKTEST_YEARS,
+                              universe_by_year=_by_year)
     bt["cache_day"] = day_key
     return bt
 
@@ -5821,12 +6071,11 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
                     f"{_chat_num(worst['버킷 수익률(%)'], 1, sign=True)}%")
             if bt.get("holdings_last"):
                 lines.append(f"- 마지막 리밸런싱 보유: {', '.join(bt['holdings_last'])}")
-        lines.append(f"\n한계: 거래비용·세금·슬리피지 미반영, "
-                     f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 유니버스를 "
-                     "10년 과거에 그대로 적용해 생존 편향이 매우 크고(당시 상장 "
-                     "전이거나 순위가 달랐던 종목 다수), 과거 성과가 미래 수익을 "
-                     "보장하지 않습니다. 리밸런싱 기록 전체는 추천종목 탭 전략 "
-                     "상세보기에서 CSV로 받을 수 있어요.")
+        lines.append("\n한계: 거래비용·세금·슬리피지 미반영. "
+                     + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
+                     " 과거 성과가 미래 수익을 보장하지 않습니다. "
+                     "리밸런싱 기록 전체는 추천종목 탭 전략 상세보기에서 "
+                     "CSV로 받을 수 있어요.")
         return "\n".join(lines) + footer
     if intent == "flow":
         if flow_row is not None:
@@ -5978,7 +6227,7 @@ def chatbot_context_text(question, brief) -> str:
             lines.append("\n## 전략별 추천 + 백테스트 요약 "
                          f"(전략 {len(STRATEGY_NAMES)}개, horizon 앞으로 "
                          "2주~1달, 백테스트 10년·2주 간격 리밸런싱, "
-                         "생존 편향 매우 큼)")
+                         "연도별 시점 모집단, 생존 편향 완화)")
             for name, b in buckets.items():
                 picks_b = (b or {}).get("picks")
                 pick_names = (", ".join(picks_b["종목"].tolist())
@@ -5999,7 +6248,7 @@ def chatbot_context_text(question, brief) -> str:
                     f"{_chat_frac_pct(stt.get('mdd'))}, 승률 "
                     f"{stt.get('승리 기간', stt.get('승리 개월', 0))}/"
                     f"{stt.get('기간 수', stt.get('월 수', 0))}개 기간 "
-                    "(거래비용·세금 미반영, 생존 편향 있음)")
+                    "(거래비용·세금 미반영, 연도별 시점 모집단)")
         etf_buckets = brief.get("etf_buckets") or {}
         if etf_buckets:
             lines.append("\n## 연금계좌용 국내상장 ETF 버킷 (주식 추천과 분리, "
@@ -6187,9 +6436,12 @@ def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
     _plabel = bt.get("period_label", "월")
     st.markdown(f"**백테스트 — 같은 규칙, {bt.get('rebalance_label', '월말 리밸런싱')}, "
                 "동일 비중 상위 5개 "
-                f"(벤치마크: {benchmark_label}) · 기간 {bt['start']} ~ {bt['end']} "
+                f"(벤치마크: {benchmark_label}, 일별 50/50 수익률 복리·"
+                "가격지수라 배당·환율 미반영) "
+                f"· 기간 {bt['start']} ~ {bt['end']} "
                 f"· 보유 {bt['months']}개 기간 · 거래비용·세금·슬리피지 미반영 · "
-                "현재 유니버스 기준(생존 편향 있음)**")
+                + ("연도별 시점 모집단(직전 연말 시총 상위 국내100+해외100)**"
+                   if bt.get("pit_universe") else "현재 유니버스 기준(생존 편향 있음)**"))
     stt = bt["stats"]
     metric_row([
         ("누적 수익률", pct(stt.get("total_return"))),
@@ -7923,10 +8175,9 @@ with tab9:
                               "백테스트(2주 간격, 10년)": _bt_txt})
         st.dataframe(pd.DataFrame(_sum_rows), width="stretch", hide_index=True)
         st.caption("백테스트는 같은 규칙으로 2주 간격 리밸런싱·동일비중 상위 5종목 "
-                   "10년 시뮬레이션이며, 거래비용·세금 미반영에 현재 시총 상위 "
-                   "100+100 유니버스를 10년 과거에 적용한 생존 편향이 3년보다 "
-                   "훨씬 커서 수치가 크게 부풀려져 있습니다. 전략 실력으로 "
-                   "읽지 마세요. 데일리 조회 속도와 info 성공률을 지키기 "
+                   "10년 시뮬레이션이며 거래비용·세금 미반영입니다. "
+                   + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
+                   " 데일리 조회 속도와 info 성공률을 지키기 "
                    "위해 데일리 탭에서는 10년 백테스트를 자동 계산하지 "
                    "않습니다. '아직 계산 안 함'이면 추천종목 탭에서 "
                    "불러와 확인하세요(이미 계산된 결과는 여기에 표시됩니다).")
@@ -8122,15 +8373,31 @@ with tab_picks:
                 "벤치마크 누적": pct(_stt.get("벤치마크 누적 수익률")),
             })
         st.dataframe(pd.DataFrame(_cmp_rows), width="stretch", hide_index=True)
-        st.caption("벤치마크는 S&P500 50% + KOSPI 50%. 거래비용·세금·슬리피지 "
-                   "미반영입니다. 특히 현재 시총 상위 100+100 유니버스를 10년 "
-                   "과거에 그대로 적용한 생존 편향이 3년 백테스트보다 훨씬 "
-                   "큽니다 — 10년 전에는 상장 전이었거나 시총 순위가 달랐던 "
-                   "종목이 많고, 상장폐지·순위 이탈 종목은 빠져 있어 누적 "
-                   "수익률이 크게 부풀려져 있습니다. 상장 후 종가 65거래일이 "
-                   "쌓이기 전 구간에서는 해당 종목을 선정에서 제외합니다. "
-                   "구간별 성과(최근 3년/이전/전반/후반)로 특정 구간에만 통한 "
-                   "전략인지 함께 확인하세요.")
+        st.caption("벤치마크는 S&P500 50% + KOSPI 50%를 일별 수익률로 "
+                   "가중해 복리 누적한 값입니다(매일 50/50 재조정, 가격지수라 "
+                   "배당 미반영, 환율 미반영이라 각국 통화 수익률 평균). "
+                   "거래비용·세금·슬리피지 미반영입니다. "
+                   + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
+                   " 상장 후 종가 65거래일이 쌓이기 전 구간에서는 해당 "
+                   "종목을 선정에서 제외합니다. 구간별 성과(최근 3년/이전/"
+                   "전반/후반)로 특정 구간에만 통한 전략인지 함께 "
+                   "확인하세요.")
+        with st.expander("📅 연도별 백테스트 모집단 (직전 연말 시총 상위 "
+                         "국내 100 + 해외 100)"):
+            st.dataframe(pd.DataFrame(pit_universe_rows()),
+                         width="stretch", hide_index=True)
+            st.caption("국내 원천: KRX 정보데이터시스템 전종목 시세 "
+                       "(코스피+코스닥 보통주, 우선주·스팩 제외, 리츠·인프라 "
+                       "포함) 각 연도 마지막 거래일. 해외 원천: "
+                       "StockAnalysis.com 종목별 연말 시총(미국 상장·ADR·"
+                       "복수클래스 총액), 보완 CompaniesMarketCap·SEC "
+                       "EDGAR. 상장폐지·피인수 종목 가격은 야후에 없어 "
+                       "KRX·Sina 원본을 파일로 보존해 포함했습니다(국내 "
+                       "11종목·해외 9종목, 구 FOXA는 같은 회사 Class B인 "
+                       "FOX 프록시). 합병 대가(현금·주식교환)는 마지막 "
+                       "종가 이후 반영되지 않습니다. 모집단 교체 시점과 "
+                       "선정 가능 종목 수는 각 전략 상세보기의 기간별 "
+                       "기록에서 확인할 수 있습니다.")
         for _si, _sdef in enumerate(STRATEGY_DEFS):
             _name = _sdef["이름"]
             _b = buckets.get(_name, {})
@@ -8163,13 +8430,11 @@ with tab_picks:
             render_bucket_backtest(
                 _name, _b.get("backtest"), "S&P500 50% + KOSPI 50%",
                 f"t_picks_bt_{_si}",
-                "거래비용·세금·슬리피지 미반영, "
-                f"{UNIVERSE_SNAPSHOT_DATE} 현재 시총 상위 100+100 유니버스를 "
-                "10년 과거에 그대로 적용해 생존 편향이 매우 큽니다(상장폐지·"
-                "순위 이탈 종목 제외, 10년 전 상장 전이거나 순위가 달랐던 "
-                "종목 다수, 상장 후 65거래일 미만 구간은 선정 제외). "
-                "배당 재투자 미반영(가격 수익률), 과거 성과가 미래 수익을 "
-                "보장하지 않습니다.",
+                "거래비용·세금·슬리피지 미반영. "
+                + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
+                " 상장 후 65거래일 미만 구간은 선정 제외, 배당 재투자 "
+                "미반영(가격 수익률), 과거 성과가 미래 수익을 보장하지 "
+                "않습니다.",
                 bt_state=("done" if _b.get("backtest") is not None
                           else "failed" if _name in _bt_failed
                           else "not_run"))
