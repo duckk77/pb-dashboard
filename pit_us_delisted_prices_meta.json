@@ -165,5 +165,6 @@
    "adjustment": "raw unadjusted (no split/dividend adjustment)"
   }
  },
- "post_adjustment_2026_12_28": "RAI 2015-09-01 2:1 분할 조정: 2015-09-01 이전 OHLC /2, 거래량 x2 (167행). 그 외 종목은 미조정 원주가(배당 미반영)."
+ "post_adjustment_2026_12_28": "RAI 2015-09-01 2:1 분할 조정: 2015-09-01 이전 OHLC /2, 거래량 x2 (167행). 그 외 종목은 미조정 원주가(배당 미반영).",
+ "semi_monthly_update_2026_12_28": "반월 모집단 합집합 206종목 중 야후 가격 없는 종목 보충: WBA(2015-01-02~2025-08-27 2,679행)·TWC(2015-01-02~2016-05-17 346행)를 Sina US_MinKService.getDailyK 미조정 원주가로 추가. 총 15,924행. FI는 야후 표기 FISV로 조회."
 }

@@ -520,17 +520,26 @@ def universe_basis_caption() -> str:
             "스냅샷이라 시총 순위가 바뀌면 갱신이 필요합니다.")
 
 # ============================================================
-# 연도별 시점(point-in-time) 백테스트 모집단 (2026-12-28 구축)
-# 각 연도 백테스트 모집단은 직전 연말 시총 상위 국내 100 +
-# 해외(미국 상장, ADR 포함) 100이다. 현재 유니버스를 과거에
-# 적용하던 생존 편향을 줄이기 위한 것으로, 연중 상장·폐지·
-# 순위 변동은 다음 연말까지 반영되지 않는다.
+# 반월 시점(point-in-time) 백테스트 모집단 (2026-12-28 개편)
+# 모집단은 매월 월중(15일)·월말 시총 상위 국내 100 + 해외(미국
+# 상장, ADR 포함) 100으로 반월마다 교체한다. 선정일에는 그날
+# 이전 가장 최근 스냅샷만 쓴다(미래 정보 사용 금지). 연말
+# 스냅샷만으로 1년을 적용하던 이전 방식은 연중 새로 강해진
+# 기업이 다음 연말까지 진입 못 하고 약해진 기업이 계속 남는
+# 문제가 있어 반월 갱신으로 바꿨다. 스냅샷 원본은
+# pit_semi_monthly_universe.csv(2015-12~2026-11, 264개).
 # 국내 원천: KRX 정보데이터시스템 전종목 시세(MDCSTAT01501)
-#   각 연도 마지막 거래일, 코스피+코스닥 보통주(우선주·스팩 제외,
-#   리츠·인프라 포함) 시총 상위 100. 연합뉴스·뉴시스 연말 표와 대조.
-# 해외 원천: StockAnalysis.com 종목별 연말 시총(ADR·복수클래스
-#   총액 포함), 보완 CompaniesMarketCap·SEC EDGAR 주식수×종가.
-#   후보 풀 기반이라 경계 종목 누락 가능성을 배제할 수 없다.
+#   스냅샷일 이하 마지막 거래일, 코스피+코스닥 보통주(우선주·
+#   스팩 제외, 리츠·인프라 포함) 시총 상위 100. 12월말
+#   스냅샷은 기존 연말 모집단(PIT_KR_MEMBERS)과 전 연도 일치.
+# 해외 원천: CompaniesMarketCap 종목별 시총 시리즈(2015~2019
+#   월별, 2020년 이후 주별 포인트 중 스냅샷일 이하 최근 값,
+#   45일 이상 오래된 포인트는 제외). 후보 풀은 기존 연말
+#   모집단 합집합 + CMC 현재 시총 상위 미국 상장 + S&P500
+#   역대 구성종목이라, 풀에 없던 종목의 월중 진입은 놓칠 수
+#   있다. CMC에 페이지가 없는 피인수 4종목(CELG·RAI·TWX·구
+#   FOXA)은 보존 가격×연말 주식수로 시총을 복원해 넣었다.
+#   FMX·KOF는 CMC 시총이 수년간 약 5배 과대해 제외했다.
 # 상장폐지·피인수 종목 가격은 야후에 없어 별도 파일로 보존한다:
 #   pit_kr_delisted_prices.csv (KRX 원본, 네이버 수정주가 비율로
 #   자본변동 조정), pit_us_delisted_prices.csv (Sina Finance,
@@ -580,52 +589,132 @@ def pit_kr_display_name(code, latest_name):
     """국내 PIT 종목 표시명: 명칭 변경·동일 명칭 재사용 때문에 코드 병기."""
     return f"{latest_name}({code})"
 
-def pit_backtest_universe():
-    """연도별 PIT 모집단 -> (표시명 합집합, fetch 이름 맵, 시장 맵, 연도별 모집단).
+PIT_UNIVERSE_CAPTION = (
+    "반월 시점 모집단(매월 월중·월말 시총 상위 국내100+해외100으로 "
+    "반월마다 교체, 선정일 이전 가장 최근 스냅샷만 사용)이라 현재 "
+    "유니버스를 과거에 적용하던 생존 편향과 연말 모집단을 1년 내내 "
+    "쓰던 낡은 모집단 문제가 크게 줄었습니다. 다만 해외 모집단은 "
+    "후보 풀 기반이라 풀에 없던 종목의 월중 진입을 놓칠 수 있고, "
+    "해외 시총 시리즈는 2019년까지 월별 포인트라 월중 스냅샷에 "
+    "전월말 값이 쓰이며, 상장폐지·피인수 종목은 마지막 종가까지만 "
+    "반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 "
+    "아닙니다. 연말 모집단 방식(2026-12-28 v20/v21) 수치와는 "
+    "모집단이 달라 직접 비교할 수 없습니다.")
+PIT_UNIVERSE_SHORT = "반월 시점 모집단(월중·월말 시총 상위 국내100+해외100)"
+_PIT_SNAPSHOT_CACHE = {}
 
-    연도별 모집단은 리밸런싱 연도 -> 표시명 집합으로, 직전 연말
-    스냅샷을 쓴다(미래 정보 사용 금지). 국내 표시명은 최신 명칭+코드,
-    fetch 이름은 코드.KS/.KQ 양쪽 후보(시장 이전 종목은 현재 접미사에
-    전 기간 히스토리가 있다). 해외 표시명은 티커 그대로다."""
-    latest_name, latest_market = {}, {}
-    for _y in sorted(PIT_KR_MEMBERS):
-        for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
-            latest_name[_code] = _name
-            latest_market[_code] = _mkt
-    universe, fetch_map, market_map, by_year = [], {}, {}, {}
-    for _y in sorted(PIT_SNAPSHOT_META):
+def _pit_snapshot_frame():
+    """반월 모집단 CSV 로딩(프로세스 내 캐시). 없으면 None."""
+    if "frame" in _PIT_SNAPSHOT_CACHE:
+        return _PIT_SNAPSHOT_CACHE["frame"]
+    import os
+    frame = None
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "pit_semi_monthly_universe.csv")
+        frame = pd.read_csv(path, dtype={"code": str},
+                            parse_dates=["snapshot_date"])
+        frame["code"] = frame["code"].astype(str)
+        if frame.empty or frame["snapshot_date"].nunique() < 24:
+            frame = None
+    except Exception:
+        frame = None
+    _PIT_SNAPSHOT_CACHE["frame"] = frame
+    return frame
+
+def pit_backtest_universe():
+    """반월 PIT 모집단 -> (표시명 합집합, fetch 맵, 시장 맵, 스냅샷 목록).
+
+    스냅샷 목록은 [(스냅샷일, 표시명 집합, 라벨)] 날짜순이며,
+    선정에는 선정일 이하 가장 최근 스냅샷만 쓴다. 국내 표시명은
+    최신 명칭+코드, fetch 이름은 코드.KS/.KQ 양쪽 후보(시장 이전
+    종목은 현재 접미사에 전 기간 히스토리가 있다). 해외 표시명은
+    티커 그대로다(FI는 야후 표기 FISV로 조회). CSV가 없으면
+    기존 연말 모집단으로 폴백한다."""
+    frame = _pit_snapshot_frame()
+    if frame is None:
+        latest_name, latest_market = {}, {}
+        for _y in sorted(PIT_KR_MEMBERS):
+            for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
+                latest_name[_code] = _name
+                latest_market[_code] = _mkt
+        universe, fetch_map, market_map, snapshots = [], {}, {}, []
+        for _y in sorted(PIT_SNAPSHOT_META):
+            _members = set()
+            for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
+                _disp = pit_kr_display_name(_code, latest_name[_code])
+                _members.add(_disp)
+                if _disp not in fetch_map:
+                    _first = ".KS" if latest_market[_code] == "KOSPI" else ".KQ"
+                    _second = ".KQ" if _first == ".KS" else ".KS"
+                    fetch_map[_disp] = [f"{_code}{_first}", f"{_code}{_second}"]
+                    market_map[_disp] = "한국"
+                    universe.append(_disp)
+            for _ticker, _cname in PIT_US_MEMBERS[_y]:
+                _members.add(_ticker)
+                if _ticker not in fetch_map:
+                    fetch_map[_ticker] = [_ticker]
+                    market_map[_ticker] = "미국"
+                    universe.append(_ticker)
+            snapshots.append((pd.Timestamp(_y + 1, 1, 1), _members,
+                              f"{_y}년말 국내100+해외100"))
+        return universe, fetch_map, market_map, snapshots
+    frame = frame.sort_values(["snapshot_date", "market", "rank"])
+    kr = frame[frame["market"] == "KR"]
+    latest_name = kr.groupby("code")["name"].last().to_dict()
+    universe, fetch_map, market_map, snapshots = [], {}, {}, []
+    for _date, _g in frame.groupby("snapshot_date"):
         _members = set()
-        for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
-            _disp = pit_kr_display_name(_code, latest_name[_code])
+        for _r in _g.itertuples():
+            if _r.market == "KR":
+                _disp = pit_kr_display_name(
+                    _r.code, latest_name.get(_r.code, _r.name))
+                if _disp not in fetch_map:
+                    fetch_map[_disp] = [f"{_r.code}.KS", f"{_r.code}.KQ"]
+                    market_map[_disp] = "한국"
+                    universe.append(_disp)
+            else:
+                _disp = _r.code
+                if _disp not in fetch_map:
+                    fetch_map[_disp] = ["FISV" if _disp == "FI" else _disp]
+                    market_map[_disp] = "미국"
+                    universe.append(_disp)
             _members.add(_disp)
-            if _disp not in fetch_map:
-                _first = ".KS" if latest_market[_code] == "KOSPI" else ".KQ"
-                _second = ".KQ" if _first == ".KS" else ".KS"
-                fetch_map[_disp] = [f"{_code}{_first}", f"{_code}{_second}"]
-                market_map[_disp] = "한국"
-                universe.append(_disp)
-        for _ticker, _cname in PIT_US_MEMBERS[_y]:
-            _members.add(_ticker)
-            if _ticker not in fetch_map:
-                fetch_map[_ticker] = [_ticker]
-                market_map[_ticker] = "미국"
-                universe.append(_ticker)
-        by_year[_y + 1] = _members
-    return universe, fetch_map, market_map, by_year
+        snapshots.append((pd.Timestamp(_date), _members,
+                          f"{pd.Timestamp(_date).date()} 반월 국내100+해외100"))
+    return universe, fetch_map, market_map, snapshots
 
 def pit_universe_rows():
-    """연도별 모집단 요약 행 (추천종목 탭 표시용)."""
+    """모집단 요약 행 (추천종목 탭 표시용): 연도별 12월말 스냅샷."""
+    frame = _pit_snapshot_frame()
+    if frame is None:
+        rows = []
+        for _y in sorted(PIT_SNAPSHOT_META):
+            _asof, _kr_cut, _us_cut = PIT_SNAPSHOT_META[_y]
+            rows.append({
+                "스냅샷 기준일": f"{_y}년말 ({_asof})",
+                "국내 100위": PIT_KR_MEMBERS[_y][-1][1],
+                "국내 컷오프 시총": f"{_kr_cut / 1e12:.2f}조원",
+                "해외 100위": PIT_US_MEMBERS[_y][-1][0],
+                "해외 컷오프 시총": f"${_us_cut / 1e9:.1f}B",
+                "모집단 종목 수": len(PIT_KR_MEMBERS[_y]) + len(PIT_US_MEMBERS[_y]),
+            })
+        return rows
     rows = []
-    for _y in sorted(PIT_SNAPSHOT_META):
-        _asof, _kr_cut, _us_cut = PIT_SNAPSHOT_META[_y]
+    dec = frame[(frame["snapshot_date"].dt.month == 12)
+                & (frame["snapshot_date"].dt.day >= 28)]
+    for _date, _g in dec.groupby("snapshot_date"):
+        _kr = _g[_g["market"] == "KR"].sort_values("rank")
+        _us = _g[_g["market"] == "US"].sort_values("rank")
+        if _kr.empty or _us.empty:
+            continue
         rows.append({
-            "적용 연도": _y + 1,
-            "모집단 기준일": f"{_y}년말 ({_asof})",
-            "국내 100위": PIT_KR_MEMBERS[_y][-1][1],
-            "국내 컷오프 시총": f"{_kr_cut / 1e12:.2f}조원",
-            "해외 100위": PIT_US_MEMBERS[_y][-1][0],
-            "해외 컷오프 시총": f"${_us_cut / 1e9:.1f}B",
-            "모집단 종목 수": len(PIT_KR_MEMBERS[_y]) + len(PIT_US_MEMBERS[_y]),
+            "스냅샷 기준일": f"{pd.Timestamp(_date).date()} (12월말)",
+            "국내 100위": _kr.iloc[-1]["name"],
+            "국내 컷오프 시총": f"{_kr.iloc[-1]['mcap'] / 1e6:.2f}조원",  # mcap은 백만원 단위
+            "해외 100위": _us.iloc[-1]["code"],
+            "해외 컷오프 시총": f"${_us.iloc[-1]['mcap'] / 1e3:.1f}B",  # mcap은 백만달러 단위
+            "모집단 종목 수": len(_g),
         })
     return rows
 
@@ -2352,8 +2441,8 @@ def bucket_volsurge_score(window: pd.DataFrame) -> tuple:
     최근 5일 평균 거래량이 60일 평균 대비 급증하고 가격이 같은 방향으로
     움직이면 수급 전환 신호로 본다. 2026-12-23 후보 평가(10년·구간
     분리)에서 모든 구간이 벤치마크를 이겨 채택했으나, 백테스트 수치가
-    비용 미반영 영향을 가장 크게 받는 전략이다(2026-12-28 연도별
-    시점 모집단 적용 전 수치는 생존 편향으로 부풀려져 있었다). 화면 캡션의 한계를 반드시 함께 읽어야 한다.
+    비용 미반영 영향을 가장 크게 받는 전략이다(2026-12-28 시점 모집단
+    적용 전 수치는 생존 편향으로 부풀려져 있었다). 화면 캡션의 한계를 반드시 함께 읽어야 한다.
     - 거래량 급증 35점(5일/60일 평균 1배→0점, 3배→35점)
     - 가격 방향 35점(최근 5일 -2%→0점, +10%→35점)
     - CMF20 30점(-0.1→0점, +0.2→30점)"""
@@ -2552,6 +2641,24 @@ STRATEGY_HORIZON = "앞으로 2주~1달"
 # 전략 변경 히스토리: 전략을 바꿀 때마다 맨 위에 한 줄 추가한다.
 # (날짜, 전략, 변경 내용, 이유)
 STRATEGY_HISTORY = [
+    {"날짜": "2026-12-28", "전략": "전체",
+     "변경 내용": "백테스트 모집단 교체 주기를 연 1회(직전 연말)에서 "
+                 "반월(매월 월중·월말)로 촘촘하게 변경: 선정일 이하 "
+                 "가장 최근 스냅샷의 시총 상위 국내100+해외100 안에서만 "
+                 "선정한다(2015-12~2026-11 스냅샷 264개). 국내는 KRX "
+                 "전종목 시세 임의일 조회, 해외는 CompaniesMarketCap "
+                 "종목별 시총 시리즈(2015~2019 월별, 2020년 이후 주별 "
+                 "포인트)로 만들었고, 후보 풀을 기존 연말 합집합+현재 "
+                 "상위+S&P500 역대 구성종목으로 넓혔다. 연말 모집단에만 "
+                 "없던 월중 진입 종목(예: MRNA 2021년 여름, XYZ·ABNB·"
+                 "ZM 등)이 모집단에 들어오고, 약해진 종목은 반월 안에 "
+                 "빠진다. CMC에 없는 피인수 4종목은 가격×주식수로 "
+                 "복원, 시총 과대 종목 FMX·KOF 제외. 연말 모집단 방식 "
+                 "수치와 직접 비교할 수 없다",
+     "이유": "사용자 지적: 연말에 이미 강해진 기업들로 모집단이 고정돼 "
+            "다음 1년 내내 적용되면 새로 강해지는 기업은 진입 못 하고 "
+            "약해진 기업이 남아 결과가 나빠질 수밖에 없다. 선정 시점 "
+            "기준으로 모집단을 갱신하는 방식으로 해결"},
     {"날짜": "2026-12-28", "전략": "전체",
      "변경 내용": "백테스트 모집단을 연도별 시점(point-in-time) 모집단으로 교체: "
                  "각 연도는 직전 연말 시총 상위 국내 100(KRX 전종목 시세, "
@@ -2757,13 +2864,25 @@ def backtest_segment_stats(monthly_rows, end_date=None,
         })
     return out
 
+def pit_pool_at(snapshots, when):
+    """선정일 이하 가장 최근 스냅샷의 (모집단 집합, 라벨).
+
+    스냅샷은 [(날짜, 집합, 라벨)] 날짜순. 첫 스냅샷보다 이르면
+    (빈 집합, None)을 돌려줘 미래 모집단을 쓰지 않는다."""
+    import bisect
+    dates = [s[0] for s in snapshots]
+    pos = bisect.bisect_right(dates, pd.Timestamp(when)) - 1
+    if pos < 0:
+        return set(), None
+    return snapshots[pos][1], snapshots[pos][2]
+
 def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
                     regime_scores: pd.Series | None = None,
                     benchmark: pd.Series | None = None,
                     n: int = 5, years: int = 3,
                     rebalance: str = "monthly",
                     bench_by_name: dict | None = None,
-                    universe_by_year: dict | None = None) -> dict | None:
+                    universe_snapshots: list | None = None) -> dict | None:
     """버킷 규칙 백테스트 (시뮬레이션). 동일 비중, 상위 n종목.
 
     - rebalance="biweekly"면 2주 간격(10거래일, 주식 전략의 2주~1달
@@ -2772,9 +2891,11 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
       n종목을 골라 다음 리밸런싱일까지 동일 비중으로 보유한다
       (미래 데이터 사용 금지).
     - bench_by_name은 상대강도 전략용 종목별 시장 지수 시리즈다.
-    - 비용·세금·슬리피지는 미반영. universe_by_year가 있으면 각
-      리밸런싱 연도의 모집단(직전 연말 시총 상위 국내100+해외100)
-      안에서만 선정한다(연도별 시점 모집단, 생존 편향 완화).
+    - 비용·세금·슬리피지는 미반영. universe_snapshots가 있으면
+      선정일 이하 가장 최근 반월 스냅샷(월중·월말 시총 상위
+      국내100+해외100) 안에서만 선정한다(반월 시점 모집단,
+      생존 편향·낡은 모집단 완화). 첫 스냅샷보다 이른 선정일은
+      모집단이 없어 건너뛴다.
     - 가격 달력: 종목별 ffill 후 수익률을 구해 상대 시장 휴장일
       다음 거래일 움직임이 누락되지 않게 하고, 보유 비중은 기간
       내내 동일비중(1/n) 고정이다(결측 수익률은 0). 상장 전 구간은
@@ -2878,14 +2999,9 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
         eligible = [k for k in names
                     if close_idx[k].searchsorted(window_end, side="right") >= 65]
         pit_label = None
-        if universe_by_year:
-            _yr = window_end.year
-            _pool = universe_by_year.get(_yr)
-            if _pool is None:
-                _prior = [y for y in universe_by_year if y <= _yr]
-                _pool = universe_by_year[max(_prior)] if _prior else set()
+        if universe_snapshots:
+            _pool, pit_label = pit_pool_at(universe_snapshots, window_end)
             eligible = [k for k in eligible if k in _pool]
-            pit_label = f"{_yr - 1}년말 국내100+해외100"
         if eligible_first is None:
             eligible_first = len(eligible)
         eligible_last = len(eligible)
@@ -3014,7 +3130,7 @@ def bucket_backtest(ohlcv: dict, macro: dict, bucket: str,
             "segments": backtest_segment_stats(
                 monthly_rows, end, exact_total=total,
                 exact_bench=(bench_cum / 100.0 - 1) if bench_s is not None else None),
-            "pit_universe": bool(universe_by_year),
+            "pit_universe": bool(universe_snapshots),
             "coverage": {"universe_n": len(names),
                          "eligible_first": eligible_first,
                          "eligible_last": eligible_last},
@@ -4930,7 +5046,7 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v21-info-count-mcap-caption"
+BACKTEST_CACHE_VERSION = "v22-pit-semi-monthly"
 # 주식 전략 백테스트 기간(년). 연금 ETF는 상장 기간이 짧은 ETF가 많아
 # 3년을 유지한다(사용자 지시는 추천 전략 백테스트 10년 연장).
 STRATEGY_BACKTEST_YEARS = 10
@@ -5025,8 +5141,9 @@ def benchmark_return_series(component_frames):
 def _pit_delisted_frames():
     """상장폐지·피인수 종목 가격 파일 -> {표시명: OHLCV 프레임}.
 
-    야후에 없는 종목이라 KRX(국내 11종목)·Sina(해외 9종목+FOX
-    프록시) 원본을 저장소 파일로 보존했다. 파일이 없으면 빈 dict."""
+    야후에 없는 종목이라 국내 13종목(KRX·네이버 수정주가)·해외
+    11종목+FOX 프록시(Sina) 원본을 저장소 파일로 보존했다.
+    파일이 없으면 빈 dict."""
     import os
     here = os.path.dirname(os.path.abspath(__file__))
     out = {}
@@ -5037,6 +5154,11 @@ def _pit_delisted_frames():
         for _y in sorted(PIT_KR_MEMBERS):
             for _code, _name, _mkt in PIT_KR_MEMBERS[_y]:
                 latest_name[_code] = _name
+        _snap = _pit_snapshot_frame()
+        if _snap is not None:
+            _kr_snap = _snap[_snap["market"] == "KR"].sort_values("snapshot_date")
+            latest_name.update(
+                _kr_snap.groupby("code")["name"].last().to_dict())
         kr["code"] = kr["code"].astype(str).str.zfill(6)
         for _code, _g in kr.groupby("code"):
             _disp = pit_kr_display_name(_code, latest_name.get(_code, _code))
@@ -5062,7 +5184,7 @@ def _pit_delisted_frames():
 
 def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers,
                          rebalance="monthly", bench_fetch_by_name=None,
-                         years=3, universe_by_year=None):
+                         years=3, universe_snapshots=None):
     """버킷 백테스트 공통 실행부 (주식·연금 ETF 공용).
 
     universe는 화면 표시명 목록, fetch_map은 표시명 -> fetch_data 이름
@@ -5102,13 +5224,22 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers,
             if _ok(fetched.get(_cand)):
                 ohlcv[n] = fetched[_cand]
                 break
-    if universe_by_year:
+    if universe_snapshots:
         # 상장폐지·피인수 종목은 야후에 없어 보존 파일 가격으로 채운다.
         # FOXA처럼 야후가 다른 회사(현 Fox Corp)를 돌려주는 경우도
         # 파일 가격이 우선이다.
         for _disp, _frame in _pit_delisted_frames().items():
             if _disp in universe:
-                ohlcv[_disp] = _frame
+                _cur = ohlcv.get(_disp)
+                if _cur is not None and not _cur.empty:
+                    # 보존 파일 구간 뒤에 야후 구간이 이어지면 접합한다
+                    # (구 FOXA->현 Fox, 더존비즈온 재상장 등). 겹치는
+                    # 구간은 보존 파일이 우선이다.
+                    _tail = _cur[_cur.index > _frame.index.max()]
+                    ohlcv[_disp] = pd.concat([_frame, _tail]).sort_index() \
+                        if not _tail.empty else _frame
+                else:
+                    ohlcv[_disp] = _frame
     macro = {lab: pd.Series(fetched[mk]["Close"]).dropna()
              for lab, mk in DAILY_BUCKET_MACRO.items() if mk in fetched}
     bench = benchmark_return_series(
@@ -5138,7 +5269,7 @@ def _run_bucket_backtest(bucket_name, universe, fetch_map, benchmark_tickers,
                 bench_by_name[_nm] = pd.Series(_d["Close"]).dropna().sort_index()
     bt = bucket_backtest(ohlcv, macro, bucket_name, regime_hist, bench, 5, years,
                          rebalance=rebalance, bench_by_name=bench_by_name,
-                         universe_by_year=universe_by_year)
+                         universe_snapshots=universe_snapshots)
     if bt is not None:
         bt["regime_applied"] = regime_hist is not None
     if bt is None:
@@ -5152,9 +5283,9 @@ def _cached_bucket_backtest(bucket_name, day_key):
     10년·2주 간격 리밸런싱, 벤치마크는 S&P500 50% + KOSPI 50%.
     캐시가 살아 있는 동안은 이 함수가 실행되지 않아 데일리 프리페치는
     200일치만 받으면 된다."""
-    # 연도별 시점 모집단: 각 연도는 직전 연말 시총 상위 국내100+해외100
-    # 안에서만 선정한다(현재 유니버스를 과거에 적용하지 않는다).
-    universe, _fetch_map, _market_map, _by_year = pit_backtest_universe()
+    # 반월 시점 모집단: 선정일 이하 가장 최근 월중·월말 시총 상위
+    # 국내100+해외100 안에서만 선정한다(미래 정보 사용 금지).
+    universe, _fetch_map, _market_map, _snapshots = pit_backtest_universe()
     # 주식 전략 horizon(2주~1달)에 맞춰 2주 간격 리밸런싱으로 검증한다.
     # 상대강도 전략은 종목 시장 지수(미국 S&P500, 한국 KOSPI)를 쓴다.
     _bench_map = {n: ("^GSPC" if _market_map[n] == "미국" else "^KS11")
@@ -5164,7 +5295,7 @@ def _cached_bucket_backtest(bucket_name, day_key):
                               rebalance="biweekly",
                               bench_fetch_by_name=_bench_map,
                               years=STRATEGY_BACKTEST_YEARS,
-                              universe_by_year=_by_year)
+                              universe_snapshots=_snapshots)
     bt["cache_day"] = day_key
     return bt
 
@@ -6096,8 +6227,8 @@ def chatbot_answer(question, brief, flow_row=None, stock_names=None) -> str:
             if bt.get("holdings_last"):
                 lines.append(f"- 마지막 리밸런싱 보유: {', '.join(bt['holdings_last'])}")
         lines.append("\n한계: 거래비용·세금·슬리피지 미반영. "
-                     + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
-                     " 과거 성과가 미래 수익을 보장하지 않습니다. "
+                     + PIT_UNIVERSE_CAPTION
+                     + " 과거 성과가 미래 수익을 보장하지 않습니다. "
                      "리밸런싱 기록 전체는 추천종목 탭 전략 상세보기에서 "
                      "CSV로 받을 수 있어요.")
         return "\n".join(lines) + footer
@@ -6251,7 +6382,7 @@ def chatbot_context_text(question, brief) -> str:
             lines.append("\n## 전략별 추천 + 백테스트 요약 "
                          f"(전략 {len(STRATEGY_NAMES)}개, horizon 앞으로 "
                          "2주~1달, 백테스트 10년·2주 간격 리밸런싱, "
-                         "연도별 시점 모집단, 생존 편향 완화)")
+                         "반월 시점 모집단, 생존 편향 완화)")
             for name, b in buckets.items():
                 picks_b = (b or {}).get("picks")
                 pick_names = (", ".join(picks_b["종목"].tolist())
@@ -6272,7 +6403,7 @@ def chatbot_context_text(question, brief) -> str:
                     f"{_chat_frac_pct(stt.get('mdd'))}, 승률 "
                     f"{stt.get('승리 기간', stt.get('승리 개월', 0))}/"
                     f"{stt.get('기간 수', stt.get('월 수', 0))}개 기간 "
-                    "(거래비용·세금 미반영, 연도별 시점 모집단)")
+                    "(거래비용·세금 미반영, 반월 시점 모집단)")
         etf_buckets = brief.get("etf_buckets") or {}
         if etf_buckets:
             lines.append("\n## 연금계좌용 국내상장 ETF 버킷 (주식 추천과 분리, "
@@ -6464,7 +6595,7 @@ def render_bucket_backtest(bname, bt, benchmark_label, key_prefix,
                 "가격지수라 배당·환율 미반영) "
                 f"· 기간 {bt['start']} ~ {bt['end']} "
                 f"· 보유 {bt['months']}개 기간 · 거래비용·세금·슬리피지 미반영 · "
-                + ("연도별 시점 모집단(직전 연말 시총 상위 국내100+해외100)**"
+                + ("반월 시점 모집단(월중·월말 시총 상위 국내100+해외100)**"
                    if bt.get("pit_universe") else "현재 유니버스 기준(생존 편향 있음)**"))
     stt = bt["stats"]
     metric_row([
@@ -8200,8 +8331,8 @@ with tab9:
         st.dataframe(pd.DataFrame(_sum_rows), width="stretch", hide_index=True)
         st.caption("백테스트는 같은 규칙으로 2주 간격 리밸런싱·동일비중 상위 5종목 "
                    "10년 시뮬레이션이며 거래비용·세금 미반영입니다. "
-                   + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
-                   " 데일리 조회 속도와 info 성공률을 지키기 "
+                   + PIT_UNIVERSE_CAPTION
+                   + " 데일리 조회 속도와 info 성공률을 지키기 "
                    "위해 데일리 탭에서는 10년 백테스트를 자동 계산하지 "
                    "않습니다. '아직 계산 안 함'이면 추천종목 탭에서 "
                    "불러와 확인하세요(이미 계산된 결과는 여기에 표시됩니다).")
@@ -8402,24 +8533,33 @@ with tab_picks:
                    "그 지수 수익률 0%로 처리, 가격지수라 "
                    "배당 미반영, 환율 미반영이라 각국 통화 수익률 평균). "
                    "거래비용·세금·슬리피지 미반영입니다. "
-                   + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
-                   " 상장 후 종가 65거래일이 쌓이기 전 구간에서는 해당 "
+                   + PIT_UNIVERSE_CAPTION
+                   + " 상장 후 종가 65거래일이 쌓이기 전 구간에서는 해당 "
                    "종목을 선정에서 제외합니다. 구간별 성과(최근 3년/이전/"
                    "전반/후반)로 특정 구간에만 통한 전략인지 함께 "
                    "확인하세요.")
-        with st.expander("📅 연도별 백테스트 모집단 (직전 연말 시총 상위 "
-                         "국내 100 + 해외 100)"):
+        with st.expander("📅 반월 백테스트 모집단 (월중·월말 시총 상위 "
+                         "국내 100 + 해외 100, 반월 교체)"):
             st.dataframe(pd.DataFrame(pit_universe_rows()),
                          width="stretch", hide_index=True)
-            st.caption("국내 원천: KRX 정보데이터시스템 전종목 시세 "
-                       "(코스피+코스닥 보통주, 우선주·스팩 제외, 리츠·인프라 "
-                       "포함) 각 연도 마지막 거래일. 해외 원천: "
-                       "StockAnalysis.com 종목별 연말 시총(미국 상장·ADR·"
-                       "복수클래스 총액), 보완 CompaniesMarketCap·SEC "
-                       "EDGAR. 상장폐지·피인수 종목 가격은 야후에 없어 "
-                       "KRX·Sina 원본을 파일로 보존해 포함했습니다(국내 "
-                       "11종목·해외 9종목, 구 FOXA는 같은 회사 Class B인 "
-                       "FOX 프록시). 합병 대가(현금·주식교환)는 마지막 "
+            st.caption("표는 연도별 12월말 스냅샷만 보여주며, 실제 "
+                       "모집단은 2015-12~2026-11 반월 스냅샷 264개로 "
+                       "교체됩니다. 국내 원천: KRX 정보데이터시스템 "
+                       "전종목 시세(코스피+코스닥 보통주, 우선주·스팩 "
+                       "제외, 리츠·인프라 포함) 스냅샷일 이하 마지막 "
+                       "거래일. 해외 원천: CompaniesMarketCap 종목별 "
+                       "시총 시리즈(미국 상장·ADR·복수클래스 총액, "
+                       "2015~2019 월별·2020년 이후 주별 포인트 중 "
+                       "스냅샷일 이하 최근 값). 후보 풀은 기존 연말 "
+                       "모집단 합집합+현재 시총 상위 미국 상장+S&P500 "
+                       "역대 구성종목이라 풀에 없던 종목의 월중 진입은 "
+                       "놓칠 수 있습니다. CMC에 없는 피인수 4종목"
+                       "(CELG·RAI·TWX·구 FOXA)은 보존 가격×주식수로 "
+                       "복원했고, 시총이 약 5배 과대했던 FMX·KOF는 "
+                       "제외했습니다. 상장폐지·피인수 종목 가격은 "
+                       "야후에 없어 파일로 보존해 포함했습니다(국내 "
+                       "13종목·해외 11종목, 구 FOXA는 Class B인 FOX "
+                       "프록시). 합병 대가(현금·주식교환)는 마지막 "
                        "종가 이후 반영되지 않습니다. 모집단 교체 시점과 "
                        "선정 가능 종목 수는 각 전략 상세보기의 기간별 "
                        "기록에서 확인할 수 있습니다.")
@@ -8456,8 +8596,8 @@ with tab_picks:
                 _name, _b.get("backtest"), "S&P500 50% + KOSPI 50%",
                 f"t_picks_bt_{_si}",
                 "거래비용·세금·슬리피지 미반영. "
-                + "연도별 시점 모집단(각 연도는 직전 연말 시총 상위 국내100+해외100 안에서만 선정, 연도 교체 시 모집단 교체)이라 현재 유니버스를 과거에 적용하던 생존 편향은 크게 줄었습니다. 다만 연 1회 교체라 연중 상장·폐지·순위 변동은 다음 연말까지 미반영, 해외 모집단은 후보 풀 기반이라 경계 종목 누락 가능, 상장폐지·피인수 종목은 마지막 종가까지만 반영하고 합병 대가는 미반영이라 편향이 완전히 사라진 것은 아닙니다. 2026-12-28 이전 수치와는 모집단·계산 방식이 달라 직접 비교할 수 없습니다."
-                " 상장 후 65거래일 미만 구간은 선정 제외, 배당 재투자 "
+                + PIT_UNIVERSE_CAPTION
+                + " 상장 후 65거래일 미만 구간은 선정 제외, 배당 재투자 "
                 "미반영(가격 수익률), 과거 성과가 미래 수익을 보장하지 "
                 "않습니다.",
                 bt_state=("done" if _b.get("backtest") is not None
