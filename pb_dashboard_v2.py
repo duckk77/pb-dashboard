@@ -305,7 +305,7 @@ st.markdown(
     </style>
     <div class="hero">
       <h1>◆ PB 전문 투자 대시보드 <span class="gold">— Private View</span></h1>
-      <p>기술적 분석 · 글로벌 매크로 비교 · 밸류에이션 · 포트폴리오 · 배당 · 퀀트 스크리너 · 파생 관제 · ETF 수급 · 데일리 브리핑 · 덕칠이 챗봇</p>
+      <p>기술적 분석 · 글로벌 매크로 비교 · 밸류에이션 · 포트폴리오 · 배당 · 퀀트 스크리너 · 파생 관제 · ETF 수급 · 데일리 브리핑 · 추천종목 · 덕칠이 챗봇</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -1422,6 +1422,40 @@ def render_mcap_cards(rows, market):
     st.markdown(f'<div class="mkt-grid mkt-grid-mcap">{"".join(cards)}</div>',
                 unsafe_allow_html=True)
 
+def render_featured_cards(rows, empty_text):
+    """규칙형 특징주 카드 그리드 (종목·등락률·규칙 라벨·RVOL·기준일).
+
+    뉴스 이유는 표시하지 않는다 — 라벨은 가격·거래량 규칙 분류일 뿐이다."""
+    if not rows:
+        st.info(empty_text)
+        return
+    cards = []
+    for r in rows:
+        direction = card_direction(r.get("전일대비(%)"))
+        name = r["종목"]
+        sub = US_COMPANY_NAME.get(name, "") if r.get("시장") == "미국" else ""
+        market_txt = {"미국": "🇺🇸 미국", "한국": "🇰🇷 한국"}.get(
+            r.get("시장"), "")
+        rvol = r.get("RVOL")
+        rvol_txt = (f"RVOL {rvol:.1f}배" if rvol is not None
+                    else "RVOL 없음")
+        if r.get("라벨") == "최근 120거래일 고점 근접" \
+                and r.get("고점대비(%)") is not None:
+            rvol_txt += f" · 고점 대비 {r['고점대비(%)']:+.1f}%"
+        asof = (f"가격 {asof_short(r['기준일'])} 종가"
+                if r.get("기준일") else "가격 기준일 미상")
+        cards.append(
+            f'<div class="mkt-card light mcap-card">'
+            f'<div class="lab">{_html.escape(str(name))}</div>'
+            + (f'<div class="sub">{_html.escape(sub)}</div>' if sub else "")
+            + f'<div class="val">{float(r["전일대비(%)"]):+.2f}%</div>'
+            f'<div class="chg {direction}">'
+            f'{_html.escape(str(r["라벨"]))}</div>'
+            f'<div class="asof">{_html.escape(market_txt)} · '
+            f'{_html.escape(rvol_txt)} · {_html.escape(asof)}</div></div>')
+    st.markdown(f'<div class="mkt-grid mkt-grid-mcap">{"".join(cards)}</div>',
+                unsafe_allow_html=True)
+
 def render_sector_etf_bars(rows):
     """美 섹터·테마 ETF 등락 바. 0 기준 양쪽으로 뻗는 바 + 수치 표기."""
     if not rows:
@@ -2063,6 +2097,91 @@ def daily_movers(chg: pd.DataFrame) -> tuple:
     up = chg[chg["전일 대비(%)"] > 0].head(3).reset_index(drop=True)
     down = chg[chg["전일 대비(%)"] < 0].tail(3).iloc[::-1].reset_index(drop=True)
     return up, down
+
+# 규칙형 특징주 카드 (2026-12-29 v23): 뉴스 이유·확정/기대/주의 라벨은
+# 출처를 확인할 수 없어 만들지 않는다. 이미 받아 둔 등락률·RVOL·종가만으로
+# 분류하므로 추가 조회가 없고, 이유는 확인되지 않았음을 화면에 명시한다.
+FEATURED_REASON_NOTE = "이유는 확인되지 않음 — 가격·거래량 규칙 분류"
+FEATURED_MOVE_FLOOR_PCT = 2.0  # 급등/급락 라벨 최소 절댓값 등락률(%)
+
+def _featured_float(value):
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if np.isnan(out) else out
+
+def near_high_pct_from_closes(closes, window=120, min_days=65):
+    """종가 목록에서 최근 window 거래일 고점 대비 거리(%).
+
+    유효 종가가 min_days 미만이면 None(라벨 판정 제외). 고점과 같으면
+    0.0, 아래면 음수. 프리페치한 200일치 종가에 적용한다."""
+    vals = [v for v in (_featured_float(c) for c in (closes or []))
+            if v is not None and v > 0]
+    if len(vals) < min_days:
+        return None
+    recent = vals[-window:]
+    peak = max(recent)
+    if peak <= 0:
+        return None
+    return (recent[-1] / peak - 1.0) * 100.0
+
+def _featured_label(chg_pct, rvol, near_high_pct):
+    if chg_pct is None or chg_pct == 0.0:
+        return None  # 방향 없음 — 급락으로 잘못 붙이지 않음
+    up = chg_pct > 0
+    if abs(chg_pct) >= FEATURED_MOVE_FLOOR_PCT:
+        if rvol is not None and rvol >= 1.5:
+            return "급등+거래량 동반" if up else "급락+거래량 동반"
+        if rvol is not None and rvol < 1.0 and abs(chg_pct) >= 3.0:
+            return "급등·거래량 없음" if up else "급락·거래량 없음"
+    if up and near_high_pct is not None and near_high_pct >= -2.0:
+        return "최근 120거래일 고점 근접"
+    return None
+
+def featured_card_rows(chg, flow_by, near_high=None, top_n=3,
+                       market_by=None) -> dict:
+    """규칙 라벨이 붙는 종목을 상승/하락 분리해 카드 행으로 반환.
+
+    chg: {종목명: 등락률%} 또는 DataFrame(종목/전일 대비(%)/기준일).
+    flow_by: {종목명: {"RVOL": float, ...}} (flow_summary_fast 키).
+    near_high: {종목명: 고점 대비 거리%}. market_by: {종목명: 시장}.
+    반환: {"up": [행...], "down": [행...]} 각 등락률 절댓값 내림차순."""
+    items = []
+    if chg is not None and hasattr(chg, "columns"):
+        try:
+            asofs = (chg["기준일"] if "기준일" in chg.columns
+                     else [None] * len(chg))
+            items = list(dict(zip(
+                chg["종목"],
+                zip(chg["전일 대비(%)"], asofs))).items())
+            items = [(name, pct, asof) for name, (pct, asof) in items]
+        except (KeyError, TypeError):
+            items = []
+    elif isinstance(chg, dict):
+        items = [(name, pct, None) for name, pct in chg.items()]
+    near_high = near_high or {}
+    flow_by = flow_by or {}
+    market_by = market_by or {}
+    up_rows, down_rows = [], []
+    for name, raw_pct, asof in items:
+        pct = _featured_float(raw_pct)
+        if pct is None:
+            continue
+        flow = flow_by.get(name) or {}
+        rvol = _featured_float(flow.get("RVOL", flow.get("rvol")))
+        nh = _featured_float(near_high.get(name))
+        label = _featured_label(pct, rvol, nh)
+        if label is None:
+            continue
+        row = {"종목": name, "시장": market_by.get(name),
+               "전일대비(%)": pct, "RVOL": rvol,
+               "고점대비(%)": nh, "라벨": label,
+               "기준일": asof, "비고": FEATURED_REASON_NOTE}
+        (up_rows if pct > 0 else down_rows).append(row)
+    up_rows.sort(key=lambda r: abs(r["전일대비(%)"]), reverse=True)
+    down_rows.sort(key=lambda r: abs(r["전일대비(%)"]), reverse=True)
+    return {"up": up_rows[:top_n], "down": down_rows[:top_n]}
 
 def daily_top_picks(picks_df: pd.DataFrame, market: str, n: int = 5) -> pd.DataFrame:
     """추천 표에서 한 시장의 상위 n개만 뽑는다 (점수 내림차순)."""
@@ -5046,7 +5165,10 @@ def _fetch_daily_info_once(name):
 # v9-top100-universe: 추천 유니버스 국내·해외 시총 상위 100+100으로
 #   교체, info 1차 상위 후보 조회, 매크로 백테스트 금리 diff 변환
 #   키 수정(라벨 불일치로 pct로 계산되던 문제) + 행렬 고속화
-BACKTEST_CACHE_VERSION = "v22-pit-semi-monthly"
+# v23-featured-rule-cards: 데일리 규칙형 특징주 카드(등락률·RVOL·
+#   120거래일 고점 근접, 뉴스 이유 없음) + 브리핑 구조 변경으로 캐시
+#   무효화. 백테스트 산식은 동일하다.
+BACKTEST_CACHE_VERSION = "v23-featured-rule-cards"
 # 주식 전략 백테스트 기간(년). 연금 ETF는 상장 기간이 짧은 ETF가 많아
 # 3년을 유지한다(사용자 지시는 추천 전략 백테스트 10년 연장).
 STRATEGY_BACKTEST_YEARS = 10
@@ -5377,7 +5499,8 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
            "movers_up": pd.DataFrame(), "movers_down": pd.DataFrame(),
            "failed": [], "asof": "—", "index_asof": "기준일 미상",
            "regime_asof": "기준일 미상", "picks_asof": "기준일 미상",
-           "kr_flow_check": pd.DataFrame(), "kr_flow_failed": []}
+           "kr_flow_check": pd.DataFrame(), "kr_flow_failed": [],
+           "featured": {"up": [], "down": []}}
     if yf is None:
         out["failed"].append("yfinance 미설치")
         return out
@@ -5632,6 +5755,23 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
             chg = chg.rename(columns={"자산": "종목", "전일 대비(%)": "전일 대비(%)"})
             chg = chg.sort_values("전일 대비(%)", ascending=False)
             out["movers_up"], out["movers_down"] = daily_movers(chg)
+            # 4-0) 규칙형 특징주 카드: 받아 둔 등락률·RVOL·종가만으로
+            # 분류한다(추가 조회 없음). 뉴스 이유는 확인되지 않아
+            # 표시하지 않고, 실패해도 추천·시총 카드는 계속 진행한다.
+            try:
+                _near_high = {}
+                for _n in chg["종목"]:
+                    _d = ohlcv_win.get(_n)
+                    if _d is not None and "Close" in _d.columns:
+                        _near_high[_n] = near_high_pct_from_closes(
+                            _d["Close"].tolist())
+                out["featured"] = featured_card_rows(
+                    chg, flow_by, _near_high, top_n=3,
+                    market_by={n: ("미국" if n in DAILY_UNIVERSE_US
+                                   else "한국") for n in universe})
+            except Exception:
+                out["featured"] = {"up": [], "down": []}
+                out["failed"].append("특징주 카드 계산 실패")
             # 한국 추천 상위 5개만 네이버 실수급으로 교차확인한다.
             # 전체 유니버스가 아니라 추천 종목만 조회해 시간을 아끼고,
             # fetch_investor_flows 자체도 1시간 캐시다.
@@ -5643,7 +5783,7 @@ def fetch_daily_briefing(backtest_version=BACKTEST_CACHE_VERSION):
                 out["kr_flow_failed"] = _inv_failed
             # 4-1) 시가총액 상위 카드: 스냅샷 순위 앞쪽 12+12종목.
             # info는 추천 shortlist에 이미 있는 종목을 재사용하고,
-            # 빠진 종목만 추가 조회한다(성공 행 6시간 캐시라 재조회
+            # 빠진 종목만 추가 조회한다(성공 행 24시간 캐시라 재조회
             # 때는 대부분 캐시 히트). 등락률은 받아 둔 가격 재사용.
             _t_mcap = time.time()
             try:
@@ -8225,6 +8365,25 @@ with tab9:
         st.caption(f"전일 대비 등락률 정렬 · {brief.get('sector_etf_asof', '기준일 미상')} · "
                    "바 길이는 최대 등락률 대비 상대 크기입니다. 출처: Yahoo Finance 종가")
         render_sector_etf_bars(brief.get("sector_etf_rows"))
+        # 1-3) 규칙형 특징주 카드: 가격·거래량 규칙 분류만 표시한다.
+        # 뉴스 이유와 확정/기대/주의 같은 해석 라벨은 출처를 확인할 수
+        # 없어 넣지 않는다.
+        st.markdown("#### ⭐ 오늘의 특징주 — 규칙 분류")
+        st.caption(f"추천 유니버스(국내·해외 각 100종목) 전일 대비 등락률·"
+                   f"RVOL(당일 거래량/최근 20일 평균)·최근 120거래일 고점 "
+                   f"근접 여부만으로 분류했습니다. {FEATURED_REASON_NOTE}. "
+                   "급등·급락 라벨은 절댓값 2% 이상, 거래량 동반은 RVOL "
+                   "1.5배 이상, 거래량 없음은 3% 이상 움직였는데 RVOL "
+                   "1배 미만인 경우입니다. 출처: Yahoo Finance 종가·거래량")
+        _featured = brief.get("featured") or {"up": [], "down": []}
+        st.markdown("##### 🔺 상승 특징주")
+        render_featured_cards(
+            _featured.get("up"),
+            "규칙에 걸린 상승 특징주가 없습니다.")
+        st.markdown("##### 🔻 하락 특징주")
+        render_featured_cards(
+            _featured.get("down"),
+            "규칙에 걸린 하락 특징주가 없습니다.")
         # 2) 오늘의 레짐 한 줄 요약 (탭2와 같은 계산 재사용)
         st.markdown("#### 오늘의 레짐 한 줄 요약")
         rs = brief["regime_score"]
